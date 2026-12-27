@@ -426,6 +426,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "daachorse"
+version = "3.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5614204febbc33cc07a2806aa6440b904ac012b68eecc37f4493ea4a76455a3d"
+
+[[package]]
 name = "darling"
 version = "0.20.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -569,6 +575,17 @@ name = "fancy-regex"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6e24cb5a94bcae1e5408b0effca5cd7172ea3c5755049c5f3af4cd283a165298"
+dependencies = [
+ "bit-set",
+ "regex-automata",
+ "regex-syntax",
+]
+
+[[package]]
+name = "fancy-regex"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72cf461f865c862bb7dc573f643dd6a2b6842f7c30b07882b56bd148cc2761b8"
 dependencies = [
  "bit-set",
  "regex-automata",
@@ -1311,147 +1328,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
-name = "r80-cli"
-version = "2.0.0"
-dependencies = [
- "anyhow",
- "clap",
- "r80-engine",
- "r80-ops",
- "r80-plan",
- "r80-serve",
- "r80-weights",
- "reqwest",
- "serde_json",
- "tokio",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "r80-engine"
-version = "2.0.0"
-dependencies = [
- "anyhow",
- "base64 0.22.1",
- "fancy-regex",
- "r80-kv",
- "r80-models",
- "r80-ops",
- "r80-plan",
- "r80-vision",
- "r80-weights",
- "parking_lot",
- "serde",
- "serde_json",
- "socket2",
- "tokenizers",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "r80-kv"
-version = "2.0.0"
-dependencies = [
- "anyhow",
-]
-
-[[package]]
-name = "r80-models"
-version = "2.0.0"
-dependencies = [
- "anyhow",
- "r80-ops",
- "r80-plan",
- "r80-vision",
- "r80-weights",
- "rayon",
- "serde_json",
- "tracing",
-]
-
-[[package]]
-name = "r80-ops"
-version = "2.0.0"
-dependencies = [
- "anyhow",
- "libc",
- "r80-sys",
-]
-
-[[package]]
-name = "r80-plan"
-version = "2.0.0"
-dependencies = [
- "anyhow",
- "r80-ops",
- "serde",
- "serde_json",
- "thiserror",
- "tracing",
-]
-
-[[package]]
-name = "r80-serve"
-version = "2.0.0"
-dependencies = [
- "anyhow",
- "axum",
- "base64 0.22.1",
- "futures",
- "llguidance",
- "minijinja",
- "r80-engine",
- "r80-kv",
- "r80-vision",
- "reqwest",
- "serde",
- "serde_json",
- "tokenizers",
- "tokio",
- "tower",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "r80-sys"
-version = "2.0.0"
-dependencies = [
- "libc",
- "thiserror",
-]
-
-[[package]]
-name = "r80-vision"
-version = "2.0.0"
-dependencies = [
- "anyhow",
- "base64 0.22.1",
- "image",
- "r80-ops",
- "r80-plan",
- "r80-weights",
- "serde_json",
- "tracing",
-]
-
-[[package]]
-name = "r80-weights"
-version = "2.0.0"
-dependencies = [
- "anyhow",
- "libc",
- "r80-ops",
- "serde",
- "serde_json",
- "sha2",
- "tokenizers",
- "tracing",
-]
-
-[[package]]
 name = "parking_lot"
 version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1626,6 +1502,147 @@ name = "r-efi"
 version = "7.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
+
+[[package]]
+name = "r80-cli"
+version = "2.0.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "r80-engine",
+ "r80-ops",
+ "r80-plan",
+ "r80-serve",
+ "r80-weights",
+ "reqwest",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "r80-engine"
+version = "2.0.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "fancy-regex 0.14.0",
+ "parking_lot",
+ "r80-kv",
+ "r80-models",
+ "r80-ops",
+ "r80-plan",
+ "r80-vision",
+ "r80-weights",
+ "serde",
+ "serde_json",
+ "socket2",
+ "tokenizers",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "r80-kv"
+version = "2.0.0"
+dependencies = [
+ "anyhow",
+]
+
+[[package]]
+name = "r80-models"
+version = "2.0.0"
+dependencies = [
+ "anyhow",
+ "r80-ops",
+ "r80-plan",
+ "r80-vision",
+ "r80-weights",
+ "rayon",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
+name = "r80-ops"
+version = "2.0.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "r80-sys",
+]
+
+[[package]]
+name = "r80-plan"
+version = "2.0.0"
+dependencies = [
+ "anyhow",
+ "r80-ops",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
+name = "r80-serve"
+version = "2.0.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "futures",
+ "llguidance",
+ "minijinja",
+ "r80-engine",
+ "r80-kv",
+ "r80-vision",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokenizers",
+ "tokio",
+ "tower",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "r80-sys"
+version = "2.0.0"
+dependencies = [
+ "libc",
+ "thiserror",
+]
+
+[[package]]
+name = "r80-vision"
+version = "2.0.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "image",
+ "r80-ops",
+ "r80-plan",
+ "r80-weights",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
+name = "r80-weights"
+version = "2.0.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "r80-ops",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokenizers",
+ "tracing",
+]
 
 [[package]]
 name = "rand"
@@ -2177,17 +2194,17 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tokenizers"
-version = "0.21.4"
+version = "0.23.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a620b996116a59e184c2fa2dfd8251ea34a36d0a514758c6f966386bd2e03476"
+checksum = "7afbf6e88718afcc138bad01d6ccc3051dbbc3b2ce9793d8b8a3aeb610969cfc"
 dependencies = [
  "ahash",
- "aho-corasick",
  "compact_str",
+ "daachorse",
  "dary_heap",
  "derive_builder",
  "esaxx-rs",
- "fancy-regex",
+ "fancy-regex 0.17.0",
  "getrandom 0.3.4",
  "itertools",
  "log",
