@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: Apache-2.0
+# 1CatRT V2 Docker build context ignore rules (zero Python / zero V1 artifacts).
+.git
+.github
+.gemini
+.DS_Store
+**/target/
+**/build/
+dist/
+**/.env*
+**/*.1cw
+**/*.safetensors
+**/*.gguf
+**/*.log

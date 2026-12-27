@@ -1,0 +1,57 @@
+r80
+Copyright (c) 2026 r80 contributors
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+r80 is derived from 1CatRT (https://github.com/1CatAI/1CatRT), originally
+developed by 1CatAI and contributors under the Apache License, Version 2.0.
+Major additions in r80 include the NVIDIA Ampere (sm_80) backend, non-power-of-two
+and uneven Tensor Parallelism (TP=3, uneven MoE splits), P2P=0 Host-SHM collectives,
+heterogeneous multi-architecture Pipeline Parallelism (sm_70 + sm_80), FITQ 1.0 /
+FITQ 2.0 mixed-bit MoE kernels, and GLM-5.4 (glm_loop) model support.
+
+================================================================================
+Upstream Project Notice — 1CatRT
+================================================================================
+
+1CatRT (formerly 1Cat-vLLM V2)
+Copyright (c) 2025-2026 1CatAI and contributors
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+================================================================================
+1. GGML / llama.cpp Lookup Tables (MIT License)
+================================================================================
+
+The GGML lookup tables in crates/*/src/gguf_dequant_iq/
+and csrc/sm{70,80}/kernels/gemm/gguf_codebooks.cuh include material from
+llama.cpp (https://github.com/ggml-org/llama.cpp/blob/master/ggml/src/ggml-common.h).
+Upstream license at https://github.com/ggml-org/llama.cpp/blob/master/LICENSE
+
+MIT License
+
+Copyright (c) 2023-2026 The ggml authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+================================================================================
+2. FITQ / FITQ 2.0 Format Interoperability
+================================================================================
+
+FITQ 1.0 / FITQ 2.0 weight loading and trellis dequantization support
+interoperates with checkpoints produced by Morrowmake/fitq
+(https://github.com/Morrowmake/fitq).
