@@ -1,0 +1,56 @@
+[workspace]
+resolver = "2"
+members = [
+    "r80-sys",
+    "r80-ops",
+    "r80-plan",
+    "r80-weights",
+    "r80-kv",
+    "r80-vision",
+    "r80-models",
+    "r80-engine",
+    "r80-serve",
+    "r80-cli",
+]
+
+[workspace.package]
+version = "2.0.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+# `float_roundtrip`: numbers in tool calls keep their last digit.
+serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
+sha2 = "0.10"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+clap = { version = "4", features = ["derive"] }
+tokio = { version = "1", features = ["full"] }
+axum = "0.7"
+futures = "0.3"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+libc = "0.2"
+tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
+uuid = { version = "1", features = ["v4"] }
+parking_lot = "0.12"
+minijinja = { version = "2", features = ["builtins", "json", "loop_controls", "preserve_order"] }
+base64 = "0.22"
+fancy-regex = "0.14"
+
+r80-sys = { path = "r80-sys" }
+r80-ops = { path = "r80-ops" }
+r80-plan = { path = "r80-plan" }
+r80-weights = { path = "r80-weights" }
+r80-kv = { path = "r80-kv" }
+r80-models = { path = "r80-models" }
+r80-engine = { path = "r80-engine" }
+r80-serve = { path = "r80-serve" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"

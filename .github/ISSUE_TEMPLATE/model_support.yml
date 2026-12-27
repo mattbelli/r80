@@ -1,0 +1,63 @@
+name: Model Support Request
+description: Request support for a new model architecture, quantization format, or drafter in r80
+title: "[Model]: "
+labels: ["model-support"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Before requesting a new model, check existing recipes under `crates/r80-models/src/`
+        (`glm_loop`, `deepseek_v41`, `mistral5`, `muse_glimmer`, `qwen35_dense`, `qwen4_moe`, `gemma4`, `llama_qwen`, `inkling2`)
+        and review [NEW_MODEL_PLAYBOOK.md](https://github.com/mattbelli/r80/blob/main/NEW_MODEL_PLAYBOOK.md).
+
+  - type: input
+    id: model_link
+    attributes:
+      label: Model Repository / Checkpoint Link
+      description: Link to Hugging Face, ModelScope, or GGUF/FITQ checkpoint.
+      placeholder: "https://huggingface.co/org/model-name"
+    validations:
+      required: true
+
+  - type: textarea
+    id: config_summary
+    attributes:
+      label: Architecture, Quantization & Special Features
+      description: Include `architectures` from `config.json`, weight quantization (`FP16`/`FP8`/`FITQ`/`MXFP4`/`NVFP4`/`WNA16`/`GGUF`), attention/SSM/MoE structure, vision tower, or MTP/DFlash2/DSpark drafter.
+      render: json
+    validations:
+      required: true
+
+  - type: dropdown
+    id: closest_family
+    attributes:
+      label: Closest Existing Model Family
+      options:
+        - glm_loop (Looped Transformer MoE)
+        - deepseek_v41 (MLA + mHC + Engram MoE)
+        - mistral5 (GDP + Sparse MQA + LatentMoE)
+        - muse_glimmer (Hybrid Attention + MoE)
+        - llama_qwen (GQA Dense)
+        - qwen35_dense (GDN Hybrid Dense)
+        - qwen4_moe (GDN + QSA + PLE MoE)
+        - gemma4 (SWA/Full + YOCO + PLE + MoE/Dense)
+        - inkling2 (SConv + AttnRes)
+        - New forward topology required
+    validations:
+      required: true
+
+  - type: input
+    id: target_hardware
+    attributes:
+      label: Target GPU Topology (Ampere SM80 / Volta SM70)
+      placeholder: "e.g., 3x A100 80GB PCIe (TP3), 8x CMP 170HX (PP2xTP4), or 2x V100 + 3x A100"
+    validations:
+      required: true
+
+  - type: textarea
+    id: motivation
+    attributes:
+      label: Motivation & Willingness to Test
+      description: Why is this model important, and can you test a PR on target hardware?
+    validations:
+      required: false

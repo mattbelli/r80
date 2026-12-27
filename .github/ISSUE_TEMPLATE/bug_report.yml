@@ -1,0 +1,52 @@
+name: Bug Report
+description: Report a bug, crash, ABI mismatch, or incorrect output in r80
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please search [existing issues](https://github.com/mattbelli/r80/issues) before filing a new bug report.
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment & `r80 doctor --json`
+      description: Paste `r80 --version`, commit SHA, CUDA version, and output of `r80 doctor --json`.
+      placeholder: |
+        r80 --version:
+        git rev-parse --short HEAD:
+        CUDA / Driver:
+        r80 doctor --json:
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: command
+    attributes:
+      label: Command & Model Details
+      description: Exact `r80` command, model checkpoint/quantization format (HF Safetensors / GGUF / FITQ / `.1cw`), TP/PP topology, and drafter options.
+      placeholder: |
+        r80 serve --model /path/to/model --tp 3 --port 8000
+      render: bash
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Observed vs. Expected Behavior
+      description: Describe what happened, what you expected, and paste relevant error logs or `r80 plan --json` output.
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Pre-submission checks
+      options:
+        - label: I searched existing issues and confirmed this is not a duplicate.
+          required: true
+        - label: I verified `r80` and the CUDA backend library were built from the same commit.
+          required: true

@@ -1,0 +1,92 @@
+# SPDX-License-Identifier: Apache-2.0
+# r80 — Lean Multi-Stage AOT CUDA Production Image
+# Zero PyTorch, Zero Python runtime, Zero Triton JIT: only `r80` + AOT CUDA backend library.
+
+# ---------------------------------------------------------------------------
+# Stage 1: AOT CUDA 12.8 + Rust 2024 Builder
+# ---------------------------------------------------------------------------
+FROM nvidia/cuda:12.8.0-devel-ubuntu22.04 AS builder
+
+ARG TARGET_BACKEND=sm80
+ARG CUDA_ARCH=80
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential cmake ninja-build curl ca-certificates git pkg-config \
+      libssl-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install Rust 2024 toolchain pinned by rust-toolchain.toml
+ENV RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    PATH=/usr/local/cargo/bin:/usr/local/cuda/bin:$PATH
+WORKDIR /src
+COPY rust-toolchain.toml ./
+RUN RUST_CHANNEL="$(awk -F'"' '/channel/{print $2; exit}' rust-toolchain.toml)" \
+    && curl -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain "${RUST_CHANNEL:-1.95.0}" --profile minimal
+
+COPY csrc ./csrc
+COPY crates ./crates
+COPY tools/v2 ./tools/v2
+
+# 1. Source hygiene gate (0 Torch/Python, 0 hot-path getenv, 0 unsafe in models/engine/serve/vision)
+RUN bash tools/v2/check_v2_hygiene.sh --check-source /src
+
+# 2. Compile 100% AOT backend library, verify C ABI layout & check ELF hygiene
+RUN cmake -S "csrc/${TARGET_BACKEND}" -B /build/cpp -G Ninja \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCH}" \
+    && cmake --build /build/cpp -j"$(nproc)" \
+    && ctest --test-dir /build/cpp -R test_abi_layout --output-on-failure \
+    && bash tools/v2/check_v2_hygiene.sh --check-elf /build/cpp
+
+# 3. Compile pure-Rust 2024 `r80` binary & run PTX/SASS zero-spill audit (lmem == 0B)
+ENV ONECAT_BACKEND=${TARGET_BACKEND} \
+    ONECAT_BACKEND_LIB_DIR=/build/cpp \
+    ONECAT_RELEASE_BUILD=1 \
+    CARGO_TARGET_DIR=/build/cargo-target
+RUN cargo build --manifest-path crates/Cargo.toml --release --locked --bin r80 \
+    && bash tools/v2/check_v2_hygiene.sh --check-elf /build/cargo-target/release \
+    && LD_LIBRARY_PATH=/build/cpp /build/cargo-target/release/r80 audit-ptx "/build/cpp/lib1cat_${TARGET_BACKEND}.so" --strict
+
+# ---------------------------------------------------------------------------
+# Stage 2: Minimal CUDA 12.8 Runtime Image (zero Python, zero libtorch)
+# ---------------------------------------------------------------------------
+FROM nvidia/cuda:12.8.0-runtime-ubuntu22.04 AS runtime
+
+ARG TARGET_BACKEND=sm80
+
+LABEL org.opencontainers.image.title="r80" \
+      org.opencontainers.image.description="Pure-Rust 2024 + AOT CUDA LLM Inference Engine for NVIDIA Ampere (SM80) & Volta (SM70)" \
+      org.opencontainers.image.source="https://github.com/mattbelli/r80" \
+      org.opencontainers.image.licenses="Apache-2.0"
+
+ARG R80_UID=1000
+ARG R80_GID=1000
+
+# Minimal runtime deps: zero PyTorch, zero Python, zero compile-time NCCL.
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid "${R80_GID}" r80 \
+    && useradd --uid "${R80_UID}" --gid r80 --create-home --shell /usr/sbin/nologin r80 \
+    && install -d -m 0775 -o r80 -g r80 /var/cache/r80 /var/cache/r80/packs
+
+COPY --from=builder "/build/cpp/lib1cat_${TARGET_BACKEND}.so" "/usr/local/lib/lib1cat_${TARGET_BACKEND}.so"
+COPY --from=builder /build/cargo-target/release/r80 /usr/local/bin/r80
+COPY LICENSE NOTICE /usr/local/share/licenses/r80/
+RUN ldconfig
+
+ENV LD_LIBRARY_PATH=/usr/local/lib:${LD_LIBRARY_PATH} \
+    ONECAT_BACKEND_LIB_DIR=/usr/local/lib \
+    ONECAT_CACHE_DIR=/var/cache/r80/packs
+VOLUME ["/models", "/var/cache/r80"]
+EXPOSE 8000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+  CMD curl -fsS http://127.0.0.1:8000/health >/dev/null || exit 1
+
+USER r80:r80
+ENTRYPOINT ["r80"]
+CMD ["doctor"]

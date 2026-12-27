@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: GitHub Discussions (Questions & Usage)
+    url: https://github.com/mattbelli/r80/discussions
+    about: Ask questions, share Ampere/Volta setups, and discuss r80
+  - name: Security Vulnerability Report (Private)
+    url: https://github.com/mattbelli/r80/security/advisories/new
+    about: Report a security issue privately via GitHub Security Advisories
