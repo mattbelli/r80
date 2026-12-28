@@ -5,6 +5,7 @@
 #include "cublaslt_nn_cache.cuh"
 #include "dense_tiled_hmma.cuh"
 #include "fp8_gemm_common.cuh"
+#include "onecat/ops_fp8_tiles.h"
 
 namespace {
 
@@ -16,6 +17,7 @@ using onecat::sm70::fp8_e4m3_to_f32;
 using onecat::sm70::fp8x4_linear_to_half2x2_unscaled;
 using onecat::sm70::fp8x8_qpn8_to_half2x4_unscaled;
 using onecat::sm70::qpn8_col_from_lane;
+using onecat::sm70::fp8_detail::launch_fp8_block32_tiles_unpack;
 using onecat::sm70::fp8_detail::launch_fp8_direct_kernel;
 using onecat::sm70::gemm_detail::cublaslt_nn_f16_f32acc;
 using onecat::sm70::nvfp4_detail::pack_h2_u32;
@@ -353,6 +355,30 @@ __global__ void fp8_add_bias_slice_kernel(half* __restrict__ out,
   }
 }
 
+// Codes in tiles (ONECAT_LAYOUT_FP8_BLOCK32_TILES), multiplied as they are: 256 tokens at a time.
+OnecatStatus gemm_block32_tiles(const OnecatGemmFp8Desc& d, OnecatStream stream) {
+  constexpr int kTokens = 256;
+  for (int at = 0; at < d.m; at += kTokens) {
+    OnecatGemmFp8TilesDesc step{};
+    step.m = std::min(kTokens, d.m - at);
+    step.num_parts = 1;
+    OnecatFp8TilesPart& part = step.parts[0];
+    part.input = static_cast<const half*>(d.input) + static_cast<size_t>(at) * d.k;
+    part.tiles = d.weight_codes;
+    part.output = static_cast<half*>(d.output) + static_cast<size_t>(at) * d.n;
+    part.n = d.n;
+    part.k = d.k;
+    part.out_dtype = ONECAT_DTYPE_FP16;
+    part.code = ONECAT_FP8_TILES_E4M3_BLOCK32;
+    part.scales = d.weight_scales;
+    const OnecatStatus st = onecat_gemm_fp8_tiles(&step, stream);
+    if (st != ONECAT_OK) {
+      return st;
+    }
+  }
+  return ONECAT_OK;
+}
+
 }  // namespace
 
 extern "C" OnecatStatus onecat_gemm_fp8(OnecatSession sess,
@@ -375,7 +401,8 @@ extern "C" OnecatStatus onecat_gemm_fp8(OnecatSession sess,
         "onecat_gemm_fp8: invalid k or null pointer");
     return ONECAT_ERR_INVALID_ARG;
   }
-  if (desc->layout != ONECAT_LAYOUT_FP8_BLOCK32 &&
+  const bool tiles = desc->layout == ONECAT_LAYOUT_FP8_BLOCK32_TILES;
+  if (desc->layout != ONECAT_LAYOUT_FP8_BLOCK32 && !tiles &&
       desc->layout != ONECAT_LAYOUT_FP8_QPN8 &&
       desc->layout != ONECAT_LAYOUT_ROW_MAJOR) {
     onecat::detail::set_last_error("onecat_gemm_fp8: unsupported quant layout");
@@ -393,6 +420,23 @@ extern "C" OnecatStatus onecat_gemm_fp8(OnecatSession sess,
           "onecat_gemm_fp8: QPN8 requires n%32==0, k%16==0, block_n%32==0, "
           "block_k%16==0");
       return ONECAT_ERR_INVALID_ARG;
+    }
+  }
+
+  if (tiles) {
+    if ((desc->n % 32) != 0 || (desc->k % 64) != 0 || block_n != 32 || block_k != 32 ||
+        desc->bias != nullptr ||
+        (reinterpret_cast<uintptr_t>(desc->weight_codes) & 15u) != 0u) {
+      onecat::detail::set_last_error(
+          "onecat_gemm_fp8: tiles require n%32==0, k%64==0, blocks of 32, aligned codes and no bias");
+      return ONECAT_ERR_INVALID_ARG;
+    }
+    // Longer steps need room for at least 32 rows of the matrix in FP16.
+    const bool room = desc->workspace != nullptr &&
+                      (reinterpret_cast<uintptr_t>(desc->workspace) & 15u) == 0u &&
+                      desc->workspace_bytes >= static_cast<size_t>(desc->k) * 32 * sizeof(half);
+    if (desc->m <= 256 || !room) {
+      return gemm_block32_tiles(*desc, stream);
     }
   }
 
@@ -450,7 +494,7 @@ extern "C" OnecatStatus onecat_gemm_fp8(OnecatSession sess,
   const int m = desc->m;
   const int n = desc->n;
   const int k = desc->k;
-  const int n_align = (desc->layout == ONECAT_LAYOUT_FP8_QPN8) ? 32 : 1;
+  const int n_align = (tiles || desc->layout == ONECAT_LAYOUT_FP8_QPN8) ? 32 : 1;
   const size_t bytes_per_row = static_cast<size_t>(k) * sizeof(half);
   size_t chunk_n = desc->workspace_bytes / bytes_per_row;
   chunk_n =
@@ -474,7 +518,7 @@ extern "C" OnecatStatus onecat_gemm_fp8(OnecatSession sess,
   auto* out_ptr = static_cast<half*>(desc->output);
   const auto* codes = static_cast<const uint8_t*>(desc->weight_codes);
   const auto* scales = static_cast<const float*>(desc->weight_scales);
-  const bool use_lt_nn = (desc->layout == ONECAT_LAYOUT_FP8_QPN8) &&
+  const bool use_lt_nn = (tiles || desc->layout == ONECAT_LAYOUT_FP8_QPN8) &&
                          ((reinterpret_cast<uintptr_t>(w_buf) & 15u) == 0u) &&
                          ((reinterpret_cast<uintptr_t>(codes) & 15u) == 0u);
 
@@ -499,13 +543,21 @@ extern "C" OnecatStatus onecat_gemm_fp8(OnecatSession sess,
     const int cur = std::min<int>(static_cast<int>(chunk_n), n - n0);
     const int threads = 256;
     if (use_lt_nn) {
-      const int groups_k16 = k >> 4;
-      const dim3 grid(static_cast<unsigned>(ceil_div(cur >> 5, 4)),
-                      static_cast<unsigned>(ceil_div(groups_k16, 2)), 1u);
-      fp8_qpn8_dequant_kn_slice_kernel<<<grid, 128, 0, cu_stream>>>(
-          reinterpret_cast<const uint4*>(codes), scales, w_buf, n0, cur, cur, k,
-          block_n, block_k, num_kb);
-      st = check_kernel_launch("fp8_qpn8_dequant_kn_slice_kernel");
+      if (tiles) {
+        // Whole tiles of rows lie one after the other, and so do their scales.
+        st = launch_fp8_block32_tiles_unpack(
+            codes + static_cast<size_t>(n0) * k,
+            scales + static_cast<size_t>(n0 / block_n) * num_kb, w_buf, cur, k,
+            cu_stream);
+      } else {
+        const int groups_k16 = k >> 4;
+        const dim3 grid(static_cast<unsigned>(ceil_div(cur >> 5, 4)),
+                        static_cast<unsigned>(ceil_div(groups_k16, 2)), 1u);
+        fp8_qpn8_dequant_kn_slice_kernel<<<grid, 128, 0, cu_stream>>>(
+            reinterpret_cast<const uint4*>(codes), scales, w_buf, n0, cur, cur,
+            k, block_n, block_k, num_kb);
+        st = check_kernel_launch("fp8_qpn8_dequant_kn_slice_kernel");
+      }
       if (st != ONECAT_OK) {
         return st;
       }

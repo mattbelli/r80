@@ -5,67 +5,16 @@
 // sums of all kinds follow each other without a sync, some recorded, mixed with the FP16 ring that uses the same stages, and some rows start
 // late because other work holds the card. Last the speed against the FP16 ring plus norm; it means something only on three real cards.
 // Usage: test_sum8_norm [rounds of the speed test]
-#include "comm/comm_internal.hpp"
-#include "comm/nvlink_comm_common.cuh"
-#include "onecat/comm.h"
-#include "onecat/runtime.h"
-
-#include <algorithm>
-#include <chrono>
-#include <cmath>
-#include <cstdint>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <functional>
-#include <limits>
-#include <random>
-#include <thread>
-#include <vector>
+#include "sum8_test_util.cuh"
 
 namespace {
 
-#define CHECK_OK(expr)                                                                                                        \
-  do {                                                                                                                        \
-    const OnecatStatus st_ = (expr);                                                                                          \
-    if (st_ != ONECAT_OK) {                                                                                                   \
-      std::fprintf(stderr, "[FAIL] line %d: %s returned %d (%s)\n", __LINE__, #expr, static_cast<int>(st_), onecat_last_error()); \
-      return false;                                                                                                           \
-    }                                                                                                                         \
-  } while (0)
+using namespace sum8_test;
 
-constexpr int kRanks = 3;
 constexpr int kWidth = 6144;
 constexpr int kMostRows = 2048;
 constexpr float kEps = 1e-5f;
 constexpr size_t kRowBytes = kWidth * 2;
-
-uint16_t bits(__half h) { uint16_t u; std::memcpy(&u, &h, 2); return u; }
-__half half(uint16_t u) { __half h; std::memcpy(&h, &u, 2); return h; }
-float value(uint16_t u) { return __half2float(half(u)); }
-uint16_t rounded(float v) { return bits(__float2half_rn(v)); }
-
-// 16 numbers rounded as the cards do it: a power of two with three more mantissa bits as the scale, 127 steps on each side.
-void round8(const float* in, float* out) {
-  float top = 0.0f;
-  bool finite = true;
-  for (int i = 0; i < 16; ++i) {
-    finite = finite && std::fabs(in[i]) < 65520.0f;
-    top = std::max(top, std::fabs(in[i]));
-  }
-  if (!finite) {
-    std::fill(out, out + 16, std::numeric_limits<float>::quiet_NaN());
-    return;
-  }
-  const float exact = top * (1.0f / 127.0f);
-  uint32_t u;
-  std::memcpy(&u, &exact, 4);
-  u = std::max((u + 0xFFFFFu) >> 20, 840u) << 20;
-  float scale;
-  std::memcpy(&scale, &u, 4);
-  const float steps = 1.0f / scale;
-  for (int i = 0; i < 16; ++i) out[i] = (std::fma(in[i], steps, 12583039.0f) - 12583039.0f) * scale;
-}
 
 struct Data {
   std::vector<uint16_t> part[kRanks], residual, weight;
@@ -94,13 +43,6 @@ Data make_data(uint32_t seed) {
   for (auto& v : d.weight) v = rounded(0.5f + 0.1f * next());
   return d;
 }
-
-// How numbers travel. All parts go to `rank`, which adds them and sends the sum back, or `rank` sends its part to the rank before it, which
-// adds its own and sends on: every hop rounds.
-struct Way {
-  int rank;
-  bool chain;
-};
 
 // The residual stream and the normed one after a step over the first `rows` rows, with `way(row, col)`.
 struct Want {
@@ -148,22 +90,7 @@ Want expected(const Data& d, int rows, const std::function<Way(int, int)>& way) 
 // Small steps: the chain ends at the rank with the narrow link, so that the link between the other two carries the numbers twice.
 Way small_way(int light, int col) { return {light < 0 ? col / 512 * 3 / (kWidth / 512) : (light + 2) % 3, true}; }
 
-// Large steps: every rank adds a third of the rows. To a rank with a narrow link the parts of the others come joined.
-Way large_way(int light, int rows, int row) {
-  int owner = 0;
-  for (int end = 0; owner < 2; ++owner) {
-    end += rows / 3 + (owner < rows % 3 ? 1 : 0);
-    if (row < end) break;
-  }
-  if (owner == light) return {(light + 2) % 3, true};
-  return {owner, false};
-}
-
-struct Rank {
-  OnecatSession sess = nullptr;
-  OnecatComm comm = nullptr;
-  OnecatGraphCache graphs = nullptr;
-  OnecatStream st = nullptr;
+struct Rank : sum8_test::RankBase {
   char *part = nullptr, *residual = nullptr, *weight = nullptr;  // inputs, never written
   char *a = nullptr, *b = nullptr;                               // the step's own copies
 };
@@ -179,16 +106,6 @@ bool setup(Rank& r, int rank, const Data& d) {
   CHECK_OK(onecat_memcpy_h2d_async(r.weight, d.weight.data(), kRowBytes, r.st));
   CHECK_OK(onecat_stream_sync(r.st));
   return true;
-}
-
-bool on_ranks(Rank (&ranks)[kRanks], const std::function<bool(Rank&, int)>& body) {
-  bool ok[kRanks] = {};
-  std::vector<std::thread> threads;
-  for (int i = 0; i < kRanks; ++i) {
-    threads.emplace_back([&, i] { ok[i] = onecat_session_bind_thread(ranks[i].sess) == ONECAT_OK && body(ranks[i], i); });
-  }
-  for (auto& t : threads) t.join();
-  return ok[0] && ok[1] && ok[2];
 }
 
 OnecatCommRmsNormDesc desc_of(const Rank& r, int rows) {

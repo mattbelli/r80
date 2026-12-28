@@ -66,7 +66,7 @@ impl DeepseekV41Rank {
 
     #[inline]
     pub fn is_first_stage(&self) -> bool {
-        !self.embed_tokens.is_null()
+        !self.embed.rows.is_null()
     }
 
     #[inline]

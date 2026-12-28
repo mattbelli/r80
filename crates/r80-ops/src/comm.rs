@@ -15,7 +15,8 @@ use crate::mem::{DeviceMutPtr, DevicePtr};
 
 pub use r80_sys::ffi::{
     ONECAT_COMM_AR_FLAG_FAST_RING, ONECAT_COMM_AR_FLAG_FP32_TO_FP16,
-    OnecatCommMoeRouteSumRmsNormDesc, OnecatCommSandwichNormDesc, OnecatCommWideResDesc,
+    OnecatCommMoeRouteSumRmsNormDesc, OnecatCommSandwichNormDesc, OnecatCommSumDesc,
+    OnecatCommWideResDesc,
 };
 
 // ============================================================================
@@ -344,6 +345,19 @@ pub fn all_reduce_rms_norm_q8(
     stream: OnecatStream,
 ) -> Result<()> {
     check(unsafe { ffi::onecat_comm_all_reduce_rms_norm_q8(comm.raw(), desc, stream) })?;
+    Ok(())
+}
+
+/// Whether `all_reduce_q8` can sum rows of `hidden_size` numbers between these ranks.
+#[inline]
+pub fn has_q8_sums(comm: &Comm, hidden_size: i32) -> bool {
+    unsafe { ffi::onecat_comm_has_q8_sums(comm.raw(), hidden_size) }
+}
+
+/// Sum over three cards that only PCIe joins, with 8-bit numbers between them. Every rank gets the same bits.
+#[inline]
+pub fn all_reduce_q8(comm: &Comm, desc: &OnecatCommSumDesc, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_comm_all_reduce_q8(comm.raw(), desc, stream) })?;
     Ok(())
 }
 

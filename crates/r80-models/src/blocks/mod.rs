@@ -66,7 +66,7 @@ pub use spec_timing::{SpecGpuTimer, SpecGpuTiming};
 pub use stage_sender::{NcclSender, StageSender};
 pub use step_io::{StepDeviceStaging, StepStagingConfig};
 pub use vision_bridge::{VisionBridge, VisionEmbedCacheHook};
-pub use word_table::HostWordTable;
+pub use word_table::{HostWordTable, WordTable};
 
 use anyhow::{Result, bail};
 use r80_ops::comm as ops_comm;

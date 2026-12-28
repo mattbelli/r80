@@ -12,7 +12,7 @@
 extern "C" {
 #endif
 
-#define ONECAT_ABI_VERSION 20309u
+#define ONECAT_ABI_VERSION 20310u
 
 typedef enum OnecatStatus {
   ONECAT_OK = 0,
@@ -90,7 +90,8 @@ typedef enum OnecatQuantLayout {
   ONECAT_LAYOUT_FITQ_TRELLIS = 10,    // FITQ 1.0 trellis-packed tiles [K/16, N/16, 2*W] i16
   ONECAT_LAYOUT_SM8_G128 = 11,        // SM80 sign-magnitude INT8 [K/16, N] uint4, FP16 scale per 128
   ONECAT_LAYOUT_FP8_TILES = 12,       // FP8 E4M3 in blocks of 32 x 64 with their E8M0 scales (ops_fp8_tiles.h)
-  ONECAT_LAYOUT_FP6_TILES = 13        // The same with E2M3 codes of 6 bits
+  ONECAT_LAYOUT_FP6_TILES = 13,       // The same with E2M3 codes of 6 bits
+  ONECAT_LAYOUT_FP8_BLOCK32_TILES = 14  // FP8_BLOCK32 with its codes in tiles, made at load (SM80)
 } OnecatQuantLayout;
 
 typedef enum OnecatMoeActivation {

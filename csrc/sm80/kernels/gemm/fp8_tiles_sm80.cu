@@ -3,6 +3,7 @@
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero getenv(). max_lmem == 0B.
 
 #include "../common/sm70_common.cuh"
+#include "fp8_gemm_common.cuh"
 #include "fp8_tiles_int8.cuh"
 #include "fp8_tiles_kernels.cuh"
 
@@ -33,8 +34,12 @@ int build_params(const OnecatGemmFp8TilesDesc& d, int per_cta, Params* out) {
       return fail("n must be a multiple of 32 and k of 64", i);
     if (q.op < ONECAT_FP8_TILES_PLAIN || q.op > ONECAT_FP8_TILES_PAIR_SUM)
       return fail("unknown operation", i);
-    if (q.code != ONECAT_FP8_TILES_E4M3 && q.code != ONECAT_FP8_TILES_E2M3)
+    const bool block32 = q.code == ONECAT_FP8_TILES_E4M3_BLOCK32;
+    if (q.code != ONECAT_FP8_TILES_E4M3 && q.code != ONECAT_FP8_TILES_E2M3 && !block32)
       return fail("unknown code", i);
+    if (block32 != (d.parts[0].code == ONECAT_FP8_TILES_E4M3_BLOCK32))
+      return fail("E4M3_BLOCK32 only goes with itself", i);
+    if (block32 && (!q.scales || !aligned(q.scales, 8))) return fail("null or unaligned scales", i);
     const bool pairs = q.op != ONECAT_FP8_TILES_PLAIN;
     const int outputs = pairs ? q.n / 2 : q.n;
     const int64_t ldx = q.input_stride > 0 ? q.input_stride : q.k;
@@ -57,12 +62,26 @@ int build_params(const OnecatGemmFp8TilesDesc& d, int per_cta, Params* out) {
                           (q.op == ONECAT_FP8_TILES_SWIGLU ? kSwiglu : 0) |
                               (q.op == ONECAT_FP8_TILES_PAIR_SUM ? kPairSum : 0) |
                               (q.add_to_output != 0 ? kAdd : 0) | (fp32 ? kFp32 : 0) |
-                              (q.code == ONECAT_FP8_TILES_E2M3 ? kSixBits : 0)};
+                              (q.code == ONECAT_FP8_TILES_E2M3 ? kSixBits : 0),
+                          block32 ? static_cast<const float*>(q.scales) : nullptr};
     ctas += (tiles + per_cta - 1) / per_cta;
   }
   out->num_parts = d.num_parts;
   out->m = d.m;
   return ctas;
+}
+
+// With fewer blocks than SMs every block needs more reads in flight.
+constexpr int kFewBlocks = 108;
+
+template <bool Block32>
+OnecatStatus launch_short(const Params& p, int ctas, int dev, cudaStream_t cu) {
+  if (p.m <= 8) {
+    return ctas <= kFewBlocks ? launch_decode<8, 3, 1, Block32>(p, ctas, dev, cu)
+                              : launch_decode<4, 3, 1, Block32>(p, ctas, dev, cu);
+  }
+  return ctas * ((p.m + 15) / 16) <= kFewBlocks ? launch_decode<8, 3, 2, Block32>(p, ctas, dev, cu)
+                                                : launch_decode<4, 3, 2, Block32>(p, ctas, dev, cu);
 }
 
 // ---- In whole numbers ----
@@ -154,8 +173,12 @@ extern "C" OnecatStatus onecat_gemm_fp8_tiles(const OnecatGemmFp8TilesDesc* desc
   Params p{};
   const int ctas = build_params(*desc, decode ? 1 : kPrefillWarps, &p);
   if (ctas == 0) return ONECAT_ERR_INVALID_ARG;
-  // With fewer blocks than SMs every block needs more reads in flight.
-  constexpr int kFewBlocks = 108;
+  const bool block32 = desc->parts[0].code == ONECAT_FP8_TILES_E4M3_BLOCK32;
+  if (block32 && !decode) {
+    onecat::detail::set_last_error("onecat_gemm_fp8_tiles: E4M3_BLOCK32 takes at most %d tokens",
+                                   kDecodeTokens);
+    return ONECAT_ERR_UNSUPPORTED;
+  }
   if (!decode) {
     if (ctas * ((desc->m + 63) / 64) >= 2 * kFewBlocks)
       return launch_prefill<kPrefillWarps, 3, 8>(p, ctas, dev, cu);
@@ -163,12 +186,7 @@ extern "C" OnecatStatus onecat_gemm_fp8_tiles(const OnecatGemmFp8TilesDesc* desc
     return launch_prefill<kPrefillWarps / 2, 3, 4>(p, build_params(*desc, kPrefillWarps / 2, &p),
                                                    dev, cu);
   }
-  if (desc->m <= 8) {
-    return ctas <= kFewBlocks ? launch_decode<8, 3, 1>(p, ctas, dev, cu)
-                              : launch_decode<4, 3, 1>(p, ctas, dev, cu);
-  }
-  return ctas * ((desc->m + 15) / 16) <= kFewBlocks ? launch_decode<8, 3, 2>(p, ctas, dev, cu)
-                                                    : launch_decode<4, 3, 2>(p, ctas, dev, cu);
+  return block32 ? launch_short<true>(p, ctas, dev, cu) : launch_short<false>(p, ctas, dev, cu);
 }
 
 extern "C" OnecatStatus onecat_gemm_fp8_tiles_int8_bytes(int32_t n, int32_t k, int32_t m,
@@ -237,3 +255,35 @@ extern "C" OnecatStatus onecat_gemm_fp8_tiles_prepare(void* tiles, int32_t n, in
   }
   return onecat::detail::check_cuda(cudaGetLastError(), "onecat_gemm_fp8_tiles_prepare");
 }
+
+extern "C" OnecatStatus onecat_gemm_fp8_tiles_from_rows(const void* codes, void* tiles, int32_t n,
+                                                        int32_t k, OnecatStream stream) {
+  using namespace onecat::fp8_tiles;
+  if (codes == nullptr || tiles == nullptr || codes == tiles || !aligned(tiles, 16) || n < 0 ||
+      k < 0 || n % kRows != 0 || k % kCols != 0) {
+    onecat::detail::set_last_error("onecat_gemm_fp8_tiles_from_rows: bad codes, tiles, n or k");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  const int64_t vecs = static_cast<int64_t>(n) * k / 16;
+  if (vecs == 0) return ONECAT_OK;
+  onecat::detail::ScopedDevice sd(onecat::detail::unwrap_stream_device(stream));
+  ONECAT_CUDA_CHECK(sd.err);
+  const unsigned int grid = static_cast<unsigned int>(std::min<int64_t>((vecs + 255) / 256, 65535));
+  fp8_tiles_from_rows_kernel<<<grid, 256, 0, onecat::detail::unwrap_stream(stream)>>>(
+      static_cast<const uint8_t*>(codes), static_cast<uint4*>(tiles), k / 16, vecs);
+  return onecat::detail::check_cuda(cudaGetLastError(), "onecat_gemm_fp8_tiles_from_rows");
+}
+
+namespace onecat::sm70::fp8_detail {
+
+OnecatStatus launch_fp8_block32_tiles_unpack(const void* tiles, const float* scales, half* out,
+                                             int n, int k, cudaStream_t stream) {
+  using namespace onecat::fp8_tiles;
+  const int num_tiles = n / kRows;
+  const dim3 grid(static_cast<unsigned int>((num_tiles + 3) / 4), static_cast<unsigned int>(k / 32));
+  fp8_tiles_unpack_kernel<<<grid, 128, 0, stream>>>(static_cast<const uint4*>(tiles), scales, out,
+                                                    num_tiles, k / 16);
+  return onecat::detail::check_cuda(cudaGetLastError(), "fp8_tiles_unpack_kernel");
+}
+
+}  // namespace onecat::sm70::fp8_detail

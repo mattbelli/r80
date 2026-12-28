@@ -29,7 +29,10 @@ typedef enum OnecatFp8TilesOp {
 
 typedef enum OnecatFp8TilesCode {
   ONECAT_FP8_TILES_E4M3 = 0,      // ONECAT_FP8_TILE_BYTES per block
-  ONECAT_FP8_TILES_E2M3 = 1       // ONECAT_FP6_TILE_BYTES per block
+  ONECAT_FP8_TILES_E2M3 = 1,      // ONECAT_FP6_TILE_BYTES per block
+  // The 2048 codes of a block alone, one scale per 32 rows and 32 columns in `scales`: what
+  // onecat_gemm_fp8_tiles_from_rows makes. Up to 256 tokens, SM80 only.
+  ONECAT_FP8_TILES_E4M3_BLOCK32 = 2
 } OnecatFp8TilesCode;
 
 typedef struct OnecatFp8TilesPart {
@@ -43,7 +46,9 @@ typedef struct OnecatFp8TilesPart {
   OnecatFp8TilesOp op;
   OnecatDtype out_dtype;          // ONECAT_DTYPE_FP16 or ONECAT_DTYPE_FP32
   int32_t add_to_output;          // Nonzero: on top of what the FP16 output holds
-  OnecatFp8TilesCode code;        // Of its tiles; the parts of a launch may differ
+  OnecatFp8TilesCode code;        // Of its tiles; the parts of a launch may differ, but
+                                  // E4M3_BLOCK32 only goes with itself
+  const void* scales;             // E4M3_BLOCK32: [n / 32, k / 32] FP32, 8B aligned
 } OnecatFp8TilesPart;
 
 typedef struct OnecatGemmFp8TilesDesc {
@@ -58,6 +63,12 @@ OnecatStatus onecat_gemm_fp8_tiles(const OnecatGemmFp8TilesDesc* desc,
 OnecatStatus onecat_gemm_fp8_tiles_prepare(void* tiles, int32_t n, int32_t k,
                                            OnecatFp8TilesCode code,
                                            OnecatStream stream);
+
+// The codes of a matrix in ONECAT_LAYOUT_FP8_BLOCK32, row by row, as tiles in the order of the
+// tensor cores (ONECAT_LAYOUT_FP8_BLOCK32_TILES), n * k bytes in another place. Its scales stay as
+// they are.
+OnecatStatus onecat_gemm_fp8_tiles_from_rows(const void* codes, void* tiles, int32_t n, int32_t k,
+                                             OnecatStream stream);
 
 // ---- E2M3 tiles times INT8 inputs, for steps of many tokens ----
 // The matrices of onecat_gemm_fp8_tiles about twice as fast, with inputs rounded to INT8: one unit

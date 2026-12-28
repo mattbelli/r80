@@ -83,9 +83,14 @@ OnecatStatus p2p_all_reduce_rms_norm_fp16(OnecatComm comm, void* hidden_inout,
                                           int32_t hidden_size,
                                           OnecatStream stream);
 
-/// True when `p2p_all_reduce_rms_norm_q8` can take the call: three ranks with peer access, rows of whole tiles.
+/// True when rows of `width` numbers can be summed in 8 bits: three ranks with peer access, whole tiles.
+bool sum8_fits(const P2PGroup& group, int32_t width);
+/// The same for a call of `p2p_all_reduce_rms_norm_q8`.
 bool sum8_fits(const P2PGroup& group, const OnecatCommRmsNormDesc& desc);
 OnecatStatus p2p_all_reduce_rms_norm_q8(OnecatComm comm, const OnecatCommRmsNormDesc& desc, OnecatStream stream);
+/// Blocks per row of a small sum without a norm, and the sum with as many. All ranks have to use the same number.
+int sum8_pieces(int32_t width);
+OnecatStatus p2p_all_reduce_q8(OnecatComm comm, const OnecatCommSumDesc& desc, int pieces, OnecatStream stream);
 
 /// True when `p2p_gather_positions` can take the call: three ranks with peer access and no graph that is being recorded.
 bool gather_positions_fits(const P2PGroup& group, int self, const int32_t* rows, int32_t num_rows, int32_t per_row, cudaStream_t stream);

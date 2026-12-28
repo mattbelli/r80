@@ -17,8 +17,8 @@
 #include <string>
 
 int main() {
-  static_assert(ONECAT_ABI_VERSION == 20309u,
-                "expected 1CatRT 2.0.0 ABI 20309");
+  static_assert(ONECAT_ABI_VERSION == 20310u,
+                "expected 1CatRT 2.0.0 ABI 20310");
   static_assert(sizeof(OnecatMoeSkinnyW2Desc) == 144);
   static_assert(sizeof(OnecatMoeSkinnyNvfp4W2Desc) == 160);
   if (onecat_abi_version() != ONECAT_ABI_VERSION) {
@@ -114,8 +114,8 @@ int main() {
     return 1;
   }
 
-  if (num_structs != 176u) {
-    std::fprintf(stderr, "[FAIL] expected 176 guarded ABI structs, got %zu\n",
+  if (num_structs != 177u) {
+    std::fprintf(stderr, "[FAIL] expected 177 guarded ABI structs, got %zu\n",
                  num_structs);
     return 1;
   }
@@ -217,6 +217,7 @@ int main() {
                     offsetof(OnecatMoeSkinnyW2Desc, top_k),
                 "OnecatMoeSkinnyW2Desc::num_experts must follow top_k");
   static_assert(sizeof(OnecatCommRmsNormDesc) > 0, "empty desc");
+  static_assert(sizeof(OnecatCommSumDesc) == 40, "OnecatCommSumDesc size");
   static_assert(sizeof(OnecatCommSandwichNormDesc) == 64,
                 "OnecatCommSandwichNormDesc size");
   static_assert(sizeof(OnecatCommWideResDesc) == 112, "OnecatCommWideResDesc size");
@@ -246,10 +247,10 @@ int main() {
   static_assert(sizeof(OnecatSm8Part) == 40, "OnecatSm8Part size");
   static_assert(sizeof(OnecatSm8Segment) == 40, "OnecatSm8Segment size");
   static_assert(sizeof(OnecatGemmSm8MultiDesc) == 816, "OnecatGemmSm8MultiDesc size");
-  static_assert(sizeof(OnecatFp8TilesPart) == 64, "OnecatFp8TilesPart size");
-  static_assert(sizeof(OnecatGemmFp8TilesDesc) == 392, "OnecatGemmFp8TilesDesc size");
+  static_assert(sizeof(OnecatFp8TilesPart) == 72, "OnecatFp8TilesPart size");
+  static_assert(sizeof(OnecatGemmFp8TilesDesc) == 440, "OnecatGemmFp8TilesDesc size");
   static_assert(sizeof(OnecatFp8TilesInt8Part) == 24, "OnecatFp8TilesInt8Part size");
-  static_assert(sizeof(OnecatGemmFp8TilesInt8Desc) == 536, "OnecatGemmFp8TilesInt8Desc size");
+  static_assert(sizeof(OnecatGemmFp8TilesInt8Desc) == 584, "OnecatGemmFp8TilesInt8Desc size");
   static_assert(sizeof(OnecatLmHeadSm8TopkDesc) == 112, "OnecatLmHeadSm8TopkDesc size");
   static_assert(sizeof(OnecatLmHeadScanCopyDesc) == 56, "OnecatLmHeadScanCopyDesc size");
   static_assert(sizeof(OnecatLmHeadScanTopkDesc) == 80, "OnecatLmHeadScanTopkDesc size");

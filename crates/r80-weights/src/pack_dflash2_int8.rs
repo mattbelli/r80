@@ -11,13 +11,13 @@ use anyhow::{Context, Result, ensure};
 use tracing::info;
 
 use crate::PackSummary;
+use crate::fitq_folder::RELEASED;
 use crate::pack_dflash2::{DFLASH2_META_LEN, DFlash2SourceKind, DFlash2Spec, inspect_dflash2_spec};
 use crate::pack_dsv41_fitq::prepare_v41_vocab_head_sharded;
 use crate::pack_dsv41_layers::{
     PreparedShardedEntry, emit_rep_bytes, emit_rep_fp16, finalize_and_verify,
     write_sharded_entries_parallel,
 };
-use crate::pack_glm_loop::RELEASED;
 use crate::pack_mistral5_layers::{
     prepare_sharded_linear_sm8, push_sm8_rep_entries, push_sm8_sharded_ranks, read_linear_f32,
 };
@@ -28,10 +28,11 @@ use crate::stream_writer::StreamingOnecwWriter;
 /// The target's word table beside the rank files: one FP16 tensor, `embed_tokens.weight`.
 pub const WORD_TABLE_FILE: &str = "word_table.1cw";
 const ARCH: &str = "DFlash2DraftModel";
-const WORD_TABLE_KEYS: [&str; 3] = [
+const WORD_TABLE_KEYS: [&str; 4] = [
     "model.language_model.embed_tokens.weight",
     "model.embed_tokens.weight",
     "embed_tokens.weight",
+    "embed.weight",
 ];
 /// Inputs that share one scale, and so the smallest piece of a matrix's inputs.
 const SCALE_GROUP: usize = 128;

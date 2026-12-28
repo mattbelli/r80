@@ -35,6 +35,7 @@ mod moe;
 mod pd_kv;
 mod pp_io;
 mod profile;
+mod sums;
 mod types;
 mod verify;
 mod weights;
@@ -49,7 +50,7 @@ use r80_ops::{Comm, DeviceBuffer, DevicePtr, Event, PinnedBuf, Stream};
 use r80_plan::AccelerationProfile;
 use r80_weights::WeightArena;
 
-use crate::blocks::{StageSender, StepDeviceStaging, UnifiedLmHead};
+use crate::blocks::{StageSender, StepDeviceStaging, UnifiedLmHead, WordTable};
 
 pub use pd_kv::{PdCompCacheView, PdStageKvView};
 pub use types::{
@@ -128,7 +129,7 @@ pub struct DeepseekV41Rank {
     phys_dummy_kv_block: i32,
 
     // Stage boundary weights & shared runtime blocks
-    embed_tokens: DevicePtr,
+    embed: WordTable,
     final_norm: DevicePtr,
     lm_head: UnifiedLmHead,
     step_io: StepDeviceStaging,
@@ -220,6 +221,7 @@ pub struct DeepseekV41Rank {
     ev_shared_done: Event,
     _owned_bias_vl: Vec<DeviceBuffer>,
     halves: Halves,
+    sum8: bool, // 8-bit numbers between the cards, see `sums`
     step_image_runs: Vec<(i32, i32, bool)>,
     dsv41_vision: Option<Box<r80_vision::deepseek_vit::DeepseekV41VisionTower>>,
     layer_profiler: Option<LayerProfiler>,

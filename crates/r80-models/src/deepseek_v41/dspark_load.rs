@@ -27,7 +27,7 @@ use super::types::{
     DSPARK_META_OFF_MARKOV_PREV, DSPARK_META_OFF_POSITIONS, DSPARK_META_OFF_SLOTS,
     DSPARK_META_OFF_TOKENS, DSPARK_NOISE_TOKEN_ID, DSPARK_NUM_EXPERTS, DSPARK_NUM_LAYERS,
     DSPARK_RING_LEN, DSPARK_TOP_K, DSPARK_VERIFY_K, DSV41_SLIDING_WINDOW, DsparkDrafter,
-    DsparkLayer, MhcWeights, MoeWeights, prepack_fp8_qpn8_in_place,
+    DsparkLayer, MhcWeights, MoeWeights, prepack_fp8_in_place,
 };
 
 impl DeepseekV41Rank {
@@ -218,11 +218,11 @@ impl DeepseekV41Rank {
         let stream = sess.compute_stream();
         let embed_tokens = match arena.get_opt("embed_tokens.weight") {
             Some((_, p)) => DevicePtr::from_raw(p),
-            None if !self.embed_tokens.is_null() => self.embed_tokens,
+            None if !self.embed.rows.is_null() => self.embed.rows,
             None => DevicePtr::from_raw(arena.get("embed_tokens.weight")?.1),
         };
         let mut main_proj = LinearWeight::resolve(&arena, "main_proj")?;
-        let mut dspark_qpn8_count = usize::from(prepack_fp8_qpn8_in_place(
+        let mut dspark_qpn8_count = usize::from(prepack_fp8_in_place(
             &mut main_proj,
             &self.d_workspace,
             stream,
@@ -319,39 +319,24 @@ impl DeepseekV41Rank {
                 LinearWeight::resolve(&arena, &format!("{lp}.ffn.shared_experts.gate_up_proj"))?;
             let mut shared_down =
                 LinearWeight::resolve(&arena, &format!("{lp}.ffn.shared_experts.down_proj"))?;
-            dspark_qpn8_count += usize::from(prepack_fp8_qpn8_in_place(
-                &mut wq_a,
-                &self.d_workspace,
-                stream,
-            )?);
-            dspark_qpn8_count += usize::from(prepack_fp8_qpn8_in_place(
-                &mut wq_b,
-                &self.d_workspace,
-                stream,
-            )?);
-            dspark_qpn8_count += usize::from(prepack_fp8_qpn8_in_place(
-                &mut wkv,
-                &self.d_workspace,
-                stream,
-            )?);
+            dspark_qpn8_count +=
+                usize::from(prepack_fp8_in_place(&mut wq_a, &self.d_workspace, stream)?);
+            dspark_qpn8_count +=
+                usize::from(prepack_fp8_in_place(&mut wq_b, &self.d_workspace, stream)?);
+            dspark_qpn8_count +=
+                usize::from(prepack_fp8_in_place(&mut wkv, &self.d_workspace, stream)?);
             if can_qpn8_wo_a {
-                dspark_qpn8_count += usize::from(prepack_fp8_qpn8_in_place(
-                    &mut wo_a,
-                    &self.d_workspace,
-                    stream,
-                )?);
+                dspark_qpn8_count +=
+                    usize::from(prepack_fp8_in_place(&mut wo_a, &self.d_workspace, stream)?);
             }
-            dspark_qpn8_count += usize::from(prepack_fp8_qpn8_in_place(
-                &mut wo_b,
-                &self.d_workspace,
-                stream,
-            )?);
-            dspark_qpn8_count += usize::from(prepack_fp8_qpn8_in_place(
+            dspark_qpn8_count +=
+                usize::from(prepack_fp8_in_place(&mut wo_b, &self.d_workspace, stream)?);
+            dspark_qpn8_count += usize::from(prepack_fp8_in_place(
                 &mut shared_gate_up,
                 &self.d_workspace,
                 stream,
             )?);
-            dspark_qpn8_count += usize::from(prepack_fp8_qpn8_in_place(
+            dspark_qpn8_count += usize::from(prepack_fp8_in_place(
                 &mut shared_down,
                 &self.d_workspace,
                 stream,

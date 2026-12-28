@@ -7,14 +7,15 @@ use r80_ops::mem as ops_mem;
 use r80_ops::norm_hc as ops_norm;
 use r80_ops::tensor as ops_tensor;
 use r80_ops::{
-    DeviceMutPtr, DevicePtr, OnecatDenseLinearExDesc, OnecatDtype, OnecatGemmFp8Desc,
-    OnecatQuantLayout, OnecatRmsNormDesc, OnecatSliceCopyDesc, OnecatStream, Session,
+    DeviceMutPtr, DevicePtr, Fp8TilesLaunch, OnecatDenseLinearExDesc, OnecatDtype,
+    OnecatGemmFp8Desc, OnecatQuantLayout, OnecatRmsNormDesc, OnecatSliceCopyDesc, OnecatStream,
+    Session,
 };
 
 use crate::LinearWeight;
 
 use super::DeepseekV41Rank;
-use super::types::{DSV41_RMS_EPS, is_qpn8_direct, linear_forward_fast};
+use super::types::{DSV41_RMS_EPS, is_fp8_direct, linear_forward_fast, run_tiles_pair, tiles_for};
 
 impl DeepseekV41Rank {
     /// Runs `wq_a -> q_norm -> wq_b` and `wkv` for both target MLA and DSpark5 layers.
@@ -36,7 +37,11 @@ impl DeepseekV41Rank {
         let ws_ptr = DeviceMutPtr::from_buf(&self.d_workspace);
         let ws_bytes = self.d_workspace.len();
 
+        // Tiles (SM80) go in one launch as well.
+        let pair = [(wq_a, &self.d_q_latent), (wkv, &self.d_kv_latent)];
+        let tiles_q_kv = run_tiles_pair(&self.d_block_in, pair, num_tokens, stream)?;
         let fused_q_kv = match (wq_a, wkv) {
+            _ if tiles_q_kv => true,
             (
                 LinearWeight::Fp8 {
                     codes: qc,
@@ -99,9 +104,9 @@ impl DeepseekV41Rank {
         };
 
         let parallel_kv = !fused_q_kv
-            && is_qpn8_direct(wkv, num_tokens)
-            && is_qpn8_direct(wq_a, num_tokens)
-            && is_qpn8_direct(wq_b, num_tokens);
+            && is_fp8_direct(wkv, num_tokens)
+            && is_fp8_direct(wq_a, num_tokens)
+            && is_fp8_direct(wq_b, num_tokens);
 
         if parallel_kv {
             ops_mem::event_record(&self.ev_shared_start, stream)?;
@@ -144,7 +149,15 @@ impl DeepseekV41Rank {
             },
             stream,
         )?;
+        let tiles_q_idx = match idx_wq_b {
+            Some(idx) => {
+                let pair = [(wq_b, &self.d_q_full), (idx, &self.d_idx_q)];
+                run_tiles_pair(&self.d_q_latent, pair, num_tokens, stream)?
+            }
+            None => false,
+        };
         let fused_wq_b_idx = match (wq_b, idx_wq_b) {
+            _ if tiles_q_idx => true,
             (
                 LinearWeight::Fp8 {
                     codes: qc,
@@ -318,6 +331,25 @@ impl DeepseekV41Rank {
             && self.local_q_heads == self.local_o_groups * 8
             && (g_out & 7) == 0;
 
+        // Tiles (SM80): one launch in which every group reads its own part of the input.
+        if let Some(tiles) = tiles_for(wo_a, num_tokens) {
+            let (step, in_stride) = if group_major_attn {
+                (num_tokens * g_in, g_in)
+            } else {
+                (g_in, full_in_cols)
+            };
+            let mut launch = Fp8TilesLaunch::new(num_tokens);
+            for g in 0..self.local_o_groups {
+                launch = launch.plain_strided(
+                    &tiles.some_rows(g * g_out, g_out)?,
+                    DevicePtr::from_buf_offset(&self.d_attn_out, (g * step) as usize * 2),
+                    DeviceMutPtr::from_buf_offset(&self.d_o_mid, (g * g_out) as usize * 2),
+                    [in_stride, full_out_cols],
+                )?;
+            }
+            return launch.run(stream);
+        }
+
         if (1..=48).contains(&num_tokens)
             && group_major_attn
             && (g_out & 31) == 0
@@ -356,7 +388,7 @@ impl DeepseekV41Rank {
             return ops_linear::gemm_fp8_grouped_sm70(sess, &desc, self.local_o_groups, stream);
         }
 
-        let parallel_groups = self.local_o_groups == 2 && is_qpn8_direct(wo_a, num_tokens);
+        let parallel_groups = self.local_o_groups == 2 && is_fp8_direct(wo_a, num_tokens);
 
         if num_tokens > 1 && group_major_attn {
             let in_group_bytes = (num_tokens as usize) * (g_in as usize) * 2;

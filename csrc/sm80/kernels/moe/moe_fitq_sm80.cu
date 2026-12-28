@@ -328,10 +328,11 @@ __global__ void __launch_bounds__(operand_threads(kHidden))
 
 // The tables of a small step in one launch: the position of each assignment, and the tiles in the
 // order of the experts, which is that of their weights in memory.
+template <int kHidden>
 __device__ __forceinline__ void flow_tables(const Routing& routing, int assignments, int* position,
                                             const detail::FlowParams& f) {
-  constexpr int kThreads = operand_threads(6144), kMine = 2, kRows = kDecodeTileRows;
-  constexpr int kMax = static_cast<int>(kSmallStepTokens) * served_top_k(6144);
+  constexpr int kThreads = operand_threads(kHidden), kMine = 2, kRows = kDecodeTileRows;
+  constexpr int kMax = static_cast<int>(kSmallStepTokens) * served_top_k(kHidden);
   static_assert(kMax <= kMine * kThreads);
   extern __shared__ int flow_shared[];
   __shared__ uint64_t tokens[kMax];  // of the rows of a tile, a byte each
@@ -395,14 +396,14 @@ __device__ __forceinline__ void flow_tables(const Routing& routing, int assignme
 }
 
 // Block 0 writes the tables while the others prepare the inputs of gate and up, one token each.
-template <int kRotIn, typename InT>
-__global__ void __launch_bounds__(operand_threads(6144))
+template <int kHidden, int kRotIn, typename InT>
+__global__ void __launch_bounds__(operand_threads(kHidden))
     fitq_flow_open_kernel(const InT* x, Routing routing, int* position, int assignments, int64_t num_rows,
                           detail::FlowParams f) {
   if (blockIdx.x == 0) {
-    flow_tables(routing, assignments, position, f);
+    flow_tables<kHidden>(routing, assignments, position, f);
   } else {
-    gate_up_operand<6144, kRotIn, false, true, true>(int64_t(blockIdx.x) - 1, x, routing, nullptr, num_rows, f.in, nullptr);
+    gate_up_operand<kHidden, kRotIn, false, true, true>(int64_t(blockIdx.x) - 1, x, routing, nullptr, num_rows, f.in, nullptr);
   }
 }
 
@@ -920,10 +921,10 @@ OnecatStatus launch_combine_typed(bool is_decode, const float* down_result,
                                     "onecat_moe_fitq_forward(combine)");
 }
 
-OnecatStatus launch_combine_words(const OnecatMoeFitqDesc* desc, const WordResults& down,
-                                  const Routing& routing, const int* table,
-                                  int64_t assignments, cudaStream_t stream) {
-  constexpr int kHidden = 6144;
+template <int kHidden>
+OnecatStatus launch_combine_words_hidden(const OnecatMoeFitqDesc* desc, const WordResults& down,
+                                         const Routing& routing, const int* table,
+                                         int64_t assignments, cudaStream_t stream) {
   const int64_t blocks = (int64_t(desc->num_tokens) * (kHidden / 512) + kCombineWarps - 1) / kCombineWarps;
   if (blocks > std::numeric_limits<int>::max()) {
     onecat::detail::set_last_error("onecat_moe_fitq_forward: combine grid overflow");
@@ -940,6 +941,14 @@ OnecatStatus launch_combine_words(const OnecatMoeFitqDesc* desc, const WordResul
   kernel<<<static_cast<unsigned int>(blocks), 32 * kCombineWarps, 0, stream>>>(
       down, desc->topk_weights, routing, table, assignments, desc->num_tokens, desc->output);
   return onecat::detail::check_cuda(cudaGetLastError(), "onecat_moe_fitq_forward(combine)");
+}
+
+OnecatStatus launch_combine_words(const OnecatMoeFitqDesc* desc, const WordResults& down,
+                                  const Routing& routing, const int* table,
+                                  int64_t assignments, cudaStream_t stream) {
+  return with_hidden(desc->hidden_size, [&](auto h) {
+    return launch_combine_words_hidden<decltype(h)::value>(desc, down, routing, table, assignments, stream);
+  });
 }
 
 struct GateUpOperandCall {
@@ -999,16 +1008,16 @@ OnecatStatus launch_combine(const OnecatMoeFitqDesc* desc, const float* down,
                 onecat::detail::unwrap_stream(stream));
 }
 
-template <typename InT>
+template <int kHidden, typename InT>
 void launch_flow_open(const OnecatMoeFitqDesc* desc, const Routing& routing, int* position,
                       int assignments, const detail::FlowParams& f, cudaStream_t stream) {
   const int rot = desc->rot_in_gu;
-  const auto kernel = rot == 128   ? fitq_flow_open_kernel<128, InT>
-                      : rot == 256 ? fitq_flow_open_kernel<256, InT>
-                      : rot == 512 ? fitq_flow_open_kernel<512, InT>
-                                   : fitq_flow_open_kernel<1024, InT>;
+  const auto kernel = rot == 128   ? fitq_flow_open_kernel<kHidden, 128, InT>
+                      : rot == 256 ? fitq_flow_open_kernel<kHidden, 256, InT>
+                      : rot == 512 ? fitq_flow_open_kernel<kHidden, 512, InT>
+                                   : fitq_flow_open_kernel<kHidden, 1024, InT>;
   const size_t table_smem = 3 * sizeof(int) * static_cast<size_t>(desc->num_local_experts);
-  kernel<<<static_cast<unsigned int>(desc->num_tokens + 1), operand_threads(6144), table_smem, stream>>>(
+  kernel<<<static_cast<unsigned int>(desc->num_tokens + 1), operand_threads(kHidden), table_smem, stream>>>(
       static_cast<const InT*>(desc->hidden_states), routing, position, assignments, desc->num_tokens, f);
 }
 
@@ -1035,13 +1044,17 @@ OnecatStatus forward_in_one_launch(const OnecatMoeFitqDesc* desc, const Routing&
   f.max_tiles = std::min(assignments, assignments / kDecodeTileRows + desc->num_local_experts + 1);
 
   int* const position = table + RouteLayout::position_offset(assignments);
-  const auto open = desc->input_dtype == ONECAT_DTYPE_FP16 ? launch_flow_open<half> : launch_flow_open<__nv_bfloat16>;
-  open(desc, routing, position, assignments, f, cu_stream);
-  OnecatStatus st = onecat::detail::check_cuda(cudaGetLastError(), "onecat_moe_fitq_forward(tables + inputs)");
-  if (st != ONECAT_OK) return st;
-  st = detail::launch_flow(desc->num_tokens, desc->intermediate_size, f, cu_stream);
-  if (st != ONECAT_OK) return st;
-  return launch_combine<6144>(desc, f.out, routing, table, assignments, stream);
+  return with_hidden(desc->hidden_size, [&](auto h) {
+    constexpr int kHidden = decltype(h)::value;
+    const auto open = desc->input_dtype == ONECAT_DTYPE_FP16 ? launch_flow_open<kHidden, half>
+                                                             : launch_flow_open<kHidden, __nv_bfloat16>;
+    open(desc, routing, position, assignments, f, cu_stream);
+    OnecatStatus st = onecat::detail::check_cuda(cudaGetLastError(), "onecat_moe_fitq_forward(tables + inputs)");
+    if (st != ONECAT_OK) return st;
+    st = detail::launch_flow(desc->num_tokens, kHidden, desc->intermediate_size, f, cu_stream);
+    if (st != ONECAT_OK) return st;
+    return launch_combine<kHidden>(desc, f.out, routing, table, assignments, stream);
+  });
 }
 
 }  // namespace

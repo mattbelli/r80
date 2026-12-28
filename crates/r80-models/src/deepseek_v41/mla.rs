@@ -4,18 +4,15 @@
 use std::ptr;
 
 use anyhow::Result;
-use r80_ops::comm as ops_comm;
 use r80_ops::linear as ops_linear;
 use r80_ops::mem as ops_mem;
 use r80_ops::mla as ops_mla;
 use r80_ops::norm_hc as ops_norm;
 use r80_ops::{
-    Comm, DeviceMutPtr, DevicePtr, OnecatC2PoolNormDesc, OnecatDtype, OnecatGemmFp16Desc,
+    Comm, DeviceMutPtr, DevicePtr, OnecatC2PoolNormDesc, OnecatGemmFp16Desc,
     OnecatMlaRingCommitDesc, OnecatMlaRingPrepDesc, OnecatPagedLatentInt8WriteDesc,
     OnecatRmsNormDesc, OnecatRopeTailDesc, OnecatStream, Session,
 };
-
-use crate::blocks::require_comm;
 
 use super::DeepseekV41Rank;
 use super::profile::ProfileBucket;
@@ -417,32 +414,6 @@ impl DeepseekV41Rank {
         )?;
         if let Some(p) = &self.layer_profiler {
             p.record_span(ProfileBucket::MlaWo, t_wo, stream);
-        }
-        Ok(())
-    }
-
-    /// Adds up the cards' shares of the attention output in `d_block_out_fp16`.
-    pub(super) fn sum_attention(
-        &self,
-        comm: Option<&Comm>,
-        num_tokens: i32,
-        stream: OnecatStream,
-    ) -> Result<()> {
-        if self.tp_size <= 1 {
-            return Ok(());
-        }
-        let t_ar = self.layer_profiler.as_ref().and_then(|p| p.mark(stream));
-        let share = self.block_out_fp16_rows();
-        ops_comm::all_reduce(
-            require_comm(comm, "MLA output all_reduce")?,
-            share.into(),
-            share,
-            (num_tokens as usize) * (self.hidden_size as usize),
-            OnecatDtype::ONECAT_DTYPE_FP16,
-            stream,
-        )?;
-        if let Some(p) = &self.layer_profiler {
-            p.record_span(ProfileBucket::MlaAr, t_ar, stream);
         }
         Ok(())
     }

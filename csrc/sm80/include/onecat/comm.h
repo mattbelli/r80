@@ -108,6 +108,22 @@ OnecatStatus onecat_comm_all_reduce_rms_norm_fp16(
 OnecatStatus onecat_comm_all_reduce_rms_norm_q8(
     OnecatComm comm, const OnecatCommRmsNormDesc* desc, OnecatStream stream);
 
+// Sum over the ranks of rows of `hidden_size` numbers, without a norm behind it.
+typedef struct OnecatCommSumDesc {
+  const void* part;     // [num_tokens, hidden_size] what this rank has, FP16 or FP32
+  const void* more;     // [num_tokens, hidden_size] FP16 that is added to `part` first (NULL when unused)
+  void* out;            // [num_tokens, hidden_size] FP16, may be `part` when that is FP16
+  int32_t num_tokens;
+  int32_t hidden_size;
+  bool part_fp32;
+} OnecatCommSumDesc;
+
+// Whether `onecat_comm_all_reduce_q8` can sum rows of `hidden_size` numbers here: three SM80 ranks with peer access and a multiple of 512.
+bool onecat_comm_has_q8_sums(OnecatComm comm, int32_t hidden_size);
+
+// The sum with 8-bit numbers on the wire as in `onecat_comm_all_reduce_rms_norm_q8`. Every rank gets the same bits.
+OnecatStatus onecat_comm_all_reduce_q8(OnecatComm comm, const OnecatCommSumDesc* desc, OnecatStream stream);
+
 // Rank r has filled rows [r * n, (r + 1) * n) of `rows` [num_rows, per_row] with positions below 2^20 - 1 or -1, n = ceil(num_rows /
 // world_size). Every rank gets all rows. Unless three SM80 ranks with peer access do it outside a graph, `rows` needs room for
 // world_size * n rows.

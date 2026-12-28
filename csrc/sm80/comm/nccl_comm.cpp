@@ -764,6 +764,23 @@ OnecatStatus onecat_comm_all_reduce_rms_norm_q8(
   return onecat_comm_all_reduce_rms_norm_fp16(comm, desc, stream);
 }
 
+bool onecat_comm_has_q8_sums(OnecatComm comm, int32_t hidden_size) {
+  return comm && comm->backend == onecat::comm::CommBackend::LOCAL_P2P && onecat::comm::sum8_fits(*comm->p2p_group, hidden_size);
+}
+
+OnecatStatus onecat_comm_all_reduce_q8(OnecatComm comm, const OnecatCommSumDesc* desc, OnecatStream stream) {
+  if (!comm || !desc || !desc->part || !desc->out || desc->num_tokens < 0 || (desc->part_fp32 && desc->part == desc->out)) {
+    onecat::detail::set_last_error("onecat_comm_all_reduce_q8: invalid args");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  const uintptr_t bits = reinterpret_cast<uintptr_t>(desc->part) | reinterpret_cast<uintptr_t>(desc->more) | reinterpret_cast<uintptr_t>(desc->out);
+  if (!onecat_comm_has_q8_sums(comm, desc->hidden_size) || (bits & 15u) != 0u) {
+    onecat::detail::set_last_error("onecat_comm_all_reduce_q8: needs three ranks with peer access, a multiple of 512 numbers, 16-byte alignment");
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  return onecat::comm::p2p_all_reduce_q8(comm, *desc, onecat::comm::sum8_pieces(desc->hidden_size), stream);
+}
+
 OnecatStatus onecat_comm_all_gather_positions(OnecatComm comm, int32_t* rows, int32_t num_rows, int32_t per_row,
                                               OnecatStream stream) {
   if (!comm || !rows || num_rows < 0 || per_row <= 0) {

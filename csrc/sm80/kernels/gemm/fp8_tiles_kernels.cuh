@@ -11,6 +11,8 @@
 //   exponents  uint2 [g], word h for columns 32 * h + 0..31, byte j = row g + 8 * j. A byte
 //              is the biased FP32 exponent of the scale, made larger by what a code read as
 //              FP16 is too small: 2^8 for E4M3, 2^14 for E2M3.
+// E4M3 matrices with one scale per 32 rows and 32 columns (E4M3Block32) are the codes alone, 2048
+// bytes per block. Their FP32 scales stay in an array of their own.
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero getenv(). max_lmem == 0B.
 #pragma once
 
@@ -26,6 +28,7 @@ namespace onecat::fp8_tiles {
 
 using sm8::sm8_cp16;
 using sm8::sm8_cp16z;
+using sm8::sm8_cp8;
 using sm8::sm8_cp_commit;
 using sm8::sm8_cp_wait;
 using sm8::sm8_hfma2u_fp16;
@@ -53,6 +56,7 @@ struct PartK {
   int num_tiles;
   int first_cta;  // along grid y
   int flags;
+  const float* scales;  // E4M3Block32: [num_tiles][2 * blocks]
 };
 
 struct Params {
@@ -95,6 +99,16 @@ struct E4M3 {
     }
   }
 };
+
+// The same codes without exponents behind them: a block's scales are two FP32 numbers elsewhere.
+struct E4M3Block32 : E4M3 {
+  static constexpr int kBytes = 32 * kCodeVecs * 16;
+};
+
+template <class Code>
+constexpr bool kScalesApart = false;
+template <>
+constexpr bool kScalesApart<E4M3Block32> = true;
 
 // Every three words of a lane hold 16 columns. In each half of word t = 0..2: the pair [t][0] in
 // place (bits 15, 11..7), [t][1] (sign in bit 14, the rest in bits 6..2), and in the bits 13, 12,
@@ -205,6 +219,8 @@ __device__ __forceinline__ void decode_columns(const PartK& q, uint4* smem, int 
     px[b] = q.x + static_cast<int64_t>(row0 + (row < m ? row : 0)) * q.ldx + first * kCols + c4 * 8;
   }
 
+  const float* ps = q.scales + (static_cast<int64_t>(tile) * blocks + first) * 2;
+
   uint4* const wring = smem + warp * ST * S::kSlot;
   const uint32_t ring = static_cast<uint32_t>(__cvta_generic_to_shared(wring));
   const uint32_t d_x =
@@ -220,8 +236,12 @@ __device__ __forceinline__ void decode_columns(const PartK& q, uint4* smem, int 
 #pragma unroll
       for (int i = 0; i < Code::kCodeVecs; ++i)
         sm8_cp16(dst + static_cast<uint32_t>(i * 512 + lane * 16), pw + i * 512);
-      if (lane < kExpVecs)
+      if constexpr (kScalesApart<Code>) {
+        if (lane == 0) sm8_cp8(dst + static_cast<uint32_t>(S::kVecE * 16), ps);
+        ps += 2;
+      } else if (lane < kExpVecs) {
         sm8_cp16(dst + static_cast<uint32_t>((S::kVecE + lane) * 16), pw + Code::kCodeVecs * 512);
+      }
 #pragma unroll
       for (int b = 0; b < TB; ++b) {
         const uint32_t to = dst + d_x + static_cast<uint32_t>(b * 1024);
@@ -245,7 +265,7 @@ __device__ __forceinline__ void decode_columns(const PartK& q, uint4* smem, int 
     const uint4* const stage = wring + st * S::kSlot;
     const uint32_t stage_b = ring + static_cast<uint32_t>(st * S::kSlot * 16);
     st = (st + 1 == ST) ? 0 : (st + 1);
-    const uint2 ev = reinterpret_cast<const uint2*>(stage + S::kVecE)[g];
+    const uint2 ev = reinterpret_cast<const uint2*>(stage + S::kVecE)[kScalesApart<Code> ? 0 : g];
     Code codes;
 #pragma unroll
     for (int half64 = 0; half64 < 2; ++half64) {
@@ -273,9 +293,16 @@ __device__ __forceinline__ void decode_columns(const PartK& q, uint4* smem, int 
         }
       }
       const uint32_t e = half64 == 0 ? ev.x : ev.y;
-      const float scale[4] = {
-          __uint_as_float((e << 23) & 0x7F800000u), __uint_as_float((e << 15) & 0x7F800000u),
-          __uint_as_float((e << 7) & 0x7F800000u), __uint_as_float((e >> 1) & 0x7F800000u)};
+      float scale[4];
+      if constexpr (kScalesApart<Code>) {
+        // Codes read as FP16 are 2^8 too small.
+        scale[0] = scale[1] = scale[2] = scale[3] = __uint_as_float(e) * 256.0f;
+      } else {
+        scale[0] = __uint_as_float((e << 23) & 0x7F800000u);
+        scale[1] = __uint_as_float((e << 15) & 0x7F800000u);
+        scale[2] = __uint_as_float((e << 7) & 0x7F800000u);
+        scale[3] = __uint_as_float((e >> 1) & 0x7F800000u);
+      }
 #pragma unroll
       for (int b = 0; b < TB; ++b)
 #pragma unroll
@@ -287,7 +314,8 @@ __device__ __forceinline__ void decode_columns(const PartK& q, uint4* smem, int 
   }
 }
 
-template <int W, int ST, int TB>
+// `Block32`: all parts are E4M3Block32, or none is.
+template <int W, int ST, int TB, bool Block32>
 __global__ __launch_bounds__(W * 32) void fp8_tiles_decode_kernel(const Params p) {
   using S = DecodeShape<W, ST, TB>;
   extern __shared__ __align__(128) uint4 smem[];
@@ -312,7 +340,9 @@ __global__ __launch_bounds__(W * 32) void fp8_tiles_decode_kernel(const Params p
     for (int h = 0; h < 2; ++h)
 #pragma unroll
       for (int v = 0; v < 4; ++v) acc[b][h][v] = 0.0f;
-  if ((flags & kSixBits) != 0) {
+  if constexpr (Block32) {
+    decode_columns<E4M3Block32, W, ST, TB>(p.parts[part], smem, tile, row0, m, tid, acc);
+  } else if ((flags & kSixBits) != 0) {
     decode_columns<E2M3, W, ST, TB>(p.parts[part], smem, tile, row0, m, tid, acc);
   } else {
     decode_columns<E4M3, W, ST, TB>(p.parts[part], smem, tile, row0, m, tid, acc);
@@ -620,6 +650,103 @@ __global__ __launch_bounds__(32 * Code::kCodeVecs) void fp8_tiles_prepare_kernel
   }
 }
 
+// ---- E4M3Block32: made from rows, and unpacked again for cuBLASLt ----
+
+// uint4 by uint4, `groups` of 16 columns per row: 512 bytes of a tile hold one group of its rows.
+__global__ __launch_bounds__(256) void fp8_tiles_from_rows_kernel(
+    const uint8_t* __restrict__ rows, uint4* __restrict__ tiles, int groups, int64_t vecs) {
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  const int64_t row_bytes = static_cast<int64_t>(groups) * 16;
+  for (int64_t at = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; at < vecs;
+       at += stride) {
+    const int slot = static_cast<int>(at & 31);
+    const int lane = slot ^ ((slot >> 1) & 4);
+    const int64_t tile = (at >> 5) / groups, group = (at >> 5) % groups;
+    const uint8_t* const from =
+        rows + (tile * kRows + (lane >> 2)) * row_bytes + group * 16 + 2 * (lane & 3);
+    uint32_t w[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      w[j] = lane_word<E4M3>(j, [&](int row8, int far, int half) {
+        return static_cast<uint32_t>(from[8 * row8 * row_bytes + 8 * far + half]);
+      });
+    }
+    tiles[at] = make_uint4(w[0], w[1], w[2], w[3]);
+  }
+}
+
+// Tiles side by side -> FP16 [16 * groups][32 * num_tiles]: a column of the matrix after the other.
+// A CTA takes four tiles and 32 columns, which have one scale per tile.
+__global__ __launch_bounds__(128, 8) void fp8_tiles_unpack_kernel(
+    const uint4* __restrict__ tiles, const float* __restrict__ scales, half* __restrict__ out,
+    int num_tiles, int groups) {
+  // [column][two rows]. The column moves the row pairs around, so that no two lanes of a warp
+  // write to the same bank; four pairs next to each other stay together.
+  __shared__ __align__(16) uint32_t smem[16][64];
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int g = lane >> 2;
+  const int c4 = lane & 3;
+  const int first_tile = static_cast<int>(blockIdx.x) * 4;
+  const int tile = first_tile + warp;
+  const bool live = tile < num_tiles;
+  const int group = static_cast<int>(blockIdx.y) * 2;
+  const int64_t rows = static_cast<int64_t>(num_tiles) * kRows;
+
+  uint4 q[2] = {};
+  float scale = 0.0f;
+  if (live) {
+    const uint4* const from =
+        tiles + (static_cast<int64_t>(tile) * groups + group) * 32 + (lane ^ ((lane >> 1) & 4));
+    q[0] = __ldcs(from);
+    q[1] = __ldcs(from + 32);
+    scale = __ldg(scales + static_cast<int64_t>(tile) * (groups / 2) + group / 2) * 256.0f;
+  }
+  const half2 scale2 = __float2half2_rn(scale);
+  const bool in_fp16 = __half2float(__low2half(scale2)) == scale;
+
+  const int row8 = tid & 15;
+  half* const to = out + static_cast<int64_t>(group * 16) * rows + first_tile * kRows + row8 * 8;
+#pragma unroll
+  for (int i = 0; i < 2; ++i) {
+    if (live) {
+      uint32_t v[4][2];
+      E4M3().pairs(v, &q[i], 0);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+#pragma unroll
+        for (int f = 0; f < 2; ++f) {
+          half2 x = *reinterpret_cast<const half2*>(&v[j][f]);
+          if (in_fp16) {
+            x = __hmul2(x, scale2);
+          } else {
+            const float2 y = __half22float2(x);
+            x = __floats2half2_rn(y.x * scale, y.y * scale);
+          }
+          // Two columns of row g + 8 * j: with those of the next row they make two rows of a column.
+          const uint32_t mine = *reinterpret_cast<const uint32_t*>(&x);
+          const uint32_t other = __shfl_xor_sync(0xFFFFFFFFu, mine, 4);
+          const uint32_t two = (g & 1) == 0 ? __byte_perm(mine, other, 0x5410u)
+                                            : __byte_perm(other, mine, 0x7632u);
+          const int column = 8 * f + 2 * c4 + (g & 1);
+          smem[column][(warp * 16 + 4 * j + (g >> 1)) ^ ((column & 7) << 2)] = two;
+        }
+      }
+    }
+    __syncthreads();
+    if (first_tile * kRows + row8 * 8 < rows) {
+#pragma unroll
+      for (int half16 = 0; half16 < 2; ++half16) {
+        const int column = (tid >> 4) + 8 * half16;
+        *reinterpret_cast<uint4*>(to + static_cast<int64_t>(16 * i + column) * rows) =
+            *reinterpret_cast<const uint4*>(&smem[column][(row8 ^ (column & 7)) * 4]);
+      }
+    }
+    if (i == 0) __syncthreads();
+  }
+}
+
 template <class Kernel, class Args>
 OnecatStatus launch(Kernel kernel, std::atomic<uint32_t>& smem_mask, int smem, int threads,
                     dim3 grid, const Args& p, int dev, cudaStream_t stream) {
@@ -635,11 +762,11 @@ OnecatStatus launch(Kernel kernel, std::atomic<uint32_t>& smem_mask, int smem, i
   return onecat::detail::check_cuda(cudaGetLastError(), "onecat_gemm_fp8_tiles");
 }
 
-template <int W, int ST, int TB>
+template <int W, int ST, int TB, bool Block32>
 OnecatStatus launch_decode(const Params& p, int ctas, int dev, cudaStream_t stream) {
   using S = DecodeShape<W, ST, TB>;
   static std::atomic<uint32_t> mask{0u};
-  return launch(fp8_tiles_decode_kernel<W, ST, TB>, mask, S::kSmem, W * 32,
+  return launch(fp8_tiles_decode_kernel<W, ST, TB, Block32>, mask, S::kSmem, W * 32,
                 dim3(static_cast<unsigned int>((p.m + S::kTok - 1) / S::kTok),
                      static_cast<unsigned int>(ctas)),
                 p, dev, stream);

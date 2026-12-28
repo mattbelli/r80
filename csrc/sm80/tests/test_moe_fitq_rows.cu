@@ -2,7 +2,7 @@
 // 1CatRT 2.0.0 — FITQ 2.0 MoE: large steps, which keep the results of down in 16 bits, against the
 // same tokens in small steps, which test_moe_fitq_reference checks against host code. Popular and
 // rare experts give blocks of every number of rows, and some assignments lead nowhere. And small steps
-// that add rows of another stream to their output.
+// that add rows of another stream to their output. In the sizes of GLM-5.4 and of DeepSeek-V4.1.
 
 #include "onecat/ops_moe.h"
 #include "onecat/runtime.h"
@@ -20,7 +20,7 @@
 
 namespace {
 
-constexpr int kH = 6144, kTop = 8, kExperts = 40, kMaxRows = 500, kSmall = 64;
+constexpr int kDistinct = 40, kMaxRows = 500, kSmall = 64;
 constexpr int kCodes[] = {7, 8, 9, 3, 4};           // fq2, fq2p5, fq3, fq3p5, fq4
 constexpr int kTileBytes[] = {64, 80, 96, 112, 128};  // of 256 weights
 
@@ -68,23 +68,25 @@ std::vector<half> scales(size_t n) {
   return v;
 }
 
-struct Layer {
-  int inter;
-  bool one_turn;
-  const int64_t* ptrs;
+struct Model {
+  int hidden, top, experts;
+  float limit;  // of SwiGLU
+  std::vector<int> widths;
 };
 
-Layer random_layer(Pool& pool, int inter, bool one_turn) {
-  std::vector<int64_t> p(kExperts * 9);
-  const half *in = pool.upload(scales(kH)), *down_in = pool.upload(scales(size_t(kExperts) * inter));
-  const half* mid = pool.upload(scales(size_t(kExperts) * inter * 2));
-  std::vector<half> down_out = scales(size_t(kExperts) * kH);
+// Pointers to the matrices of `kDistinct` random experts. In a model with more, each has several numbers.
+const int64_t* random_layer(Pool& pool, const Model& m, int inter, bool one_turn) {
+  const int kH = m.hidden;
+  std::vector<int64_t> p(m.experts * 9);
+  const half *in = pool.upload(scales(kH)), *down_in = pool.upload(scales(size_t(kDistinct) * inter));
+  const half* mid = pool.upload(scales(size_t(kDistinct) * inter * 2));
+  std::vector<half> down_out = scales(size_t(kDistinct) * kH);
   for (size_t i = kH; one_turn && i < down_out.size(); ++i) {
     const auto size = static_cast<uint16_t>(__half_as_ushort(down_out[i]) & 0x7FFF);
     down_out[i] = __ushort_as_half(size | (__half_as_ushort(down_out[i % kH]) & 0x8000));
   }
   const half* out = pool.upload(down_out);
-  for (int e = 0; e < kExperts; ++e) {
+  for (int e = 0; e < kDistinct; ++e) {
     const int kinds[3] = {e % 5, e % 5, static_cast<int>(rnd() % 5)};
     for (int proj = 0; proj < 3; ++proj) {
       std::vector<uint64_t> bits(size_t(kH) * inter / 256 * kTileBytes[kinds[proj]] / 8);
@@ -95,24 +97,17 @@ Layer random_layer(Pool& pool, int inter, bool one_turn) {
       at[2] = reinterpret_cast<int64_t>(proj < 2 ? mid + size_t(e * 2 + proj) * inter : out + size_t(e) * kH);
     }
   }
-  return {inter, one_turn, pool.upload(p)};
+  for (size_t i = kDistinct * 9; i < p.size(); ++i) p[i] = p[i - kDistinct * 9];
+  return pool.upload(p);
 }
 
-}  // namespace
-
-int main() {
-  OnecatSession sess{};
-  OnecatStream stream{}, side{};
-  OnecatEvent there{};
-  ok(onecat_session_create(0, &sess) == ONECAT_OK, "session");
-  ok(onecat_stream_create(sess, 0, &stream) == ONECAT_OK && onecat_stream_create(sess, 0, &side) == ONECAT_OK, "stream");
-  ok(onecat_event_create(sess, false, &there) == ONECAT_OK, "event");
-
+void check(const Model& m, OnecatSession sess, OnecatStream stream, OnecatStream side, OnecatEvent there) {
+  const int kH = m.hidden, kTop = m.top, kExperts = m.experts;
   bool seen[9] = {};  // blocks with so many groups of 8 rows
-  for (const int inter : {512, 640, 768}) {
+  for (const int inter : m.widths) {
     for (const bool one_turn : {false, true}) {
       Pool pool;
-      const Layer layer = random_layer(pool, inter, one_turn);
+      const int64_t* const layer = random_layer(pool, m, inter, one_turn);
       const half* const x = pool.upload(scales(size_t(kMaxRows) * kH));
       size_t bytes = 0;
       ok(onecat_moe_fitq_workspace_bytes(kMaxRows, kH, inter, kTop, kExperts, 10, true, &bytes) == ONECAT_OK, "workspace");
@@ -134,7 +129,7 @@ int main() {
         for (int n : load) {
           for (; n > 0; n -= 64) seen[(std::min(n, 64) + 7) / 8] = true;
         }
-        const int32_t* const d_ids = pool.upload(ids);
+        const int32_t* d_ids = pool.upload(ids);
         const float* const d_weights = pool.upload(weights);
         const auto run = [&](int first, int count, bool flag, OnecatDtype dtype, const float* addend = nullptr) {
           ok(cudaMemset(workspace, 0xAB, bytes + kGuard) == cudaSuccess && cudaStreamSynchronize(nullptr) == cudaSuccess, "clear");
@@ -142,7 +137,7 @@ int main() {
           d.hidden_states = x + size_t(first) * kH;
           d.topk_ids = d_ids + first * kTop;
           d.topk_weights = d_weights + first * kTop;
-          d.packed_ptrs = layer.ptrs;
+          d.packed_ptrs = layer;
           d.output = out;
           d.workspace = workspace;
           d.workspace_bytes = bytes;
@@ -153,6 +148,7 @@ int main() {
           d.intermediate_size = inter;
           d.gate_code = d.up_code = d.down_code = 10;
           d.gate_unit = d.up_unit = d.down_unit = 0.03125f;
+          d.swiglu_limit = m.limit;
           d.rot_in_gu = 128;
           d.input_dtype = ONECAT_DTYPE_FP16;
           d.output_dtype = dtype;
@@ -183,12 +179,16 @@ int main() {
           ok(cudaMemcpy(got.data(), out, got.size(), cudaMemcpyDeviceToHost) == cudaSuccess, "download");
           return got;
         };
-        std::vector<uint8_t> want_bytes;
-        for (int at = 0; at < rows; at += kSmall) {
-          const auto part = run(at, std::min(kSmall, rows - at), false, ONECAT_DTYPE_FP32);
-          ok(part == run(at, std::min(kSmall, rows - at), false, ONECAT_DTYPE_FP32), "a second run of a small step gives other bits");
-          want_bytes.insert(want_bytes.end(), part.begin(), part.end());
-        }
+        const auto small_steps = [&] {
+          std::vector<uint8_t> all;
+          for (int at = 0; at < rows; at += kSmall) {
+            const auto part = run(at, std::min(kSmall, rows - at), false, ONECAT_DTYPE_FP32);
+            ok(part == run(at, std::min(kSmall, rows - at), false, ONECAT_DTYPE_FP32), "a second run of a small step gives other bits");
+            all.insert(all.end(), part.begin(), part.end());
+          }
+          return all;
+        };
+        const std::vector<uint8_t> want_bytes = small_steps();
         for (const int count : {3, 11, kSmall}) {
           std::vector<float> more(size_t(count) * kH);
           for (float& v : more) v = static_cast<float>(rnd() % 100003) / 30001.0f - 1.0f;
@@ -228,6 +228,16 @@ int main() {
           }
           return std::sqrt(all / all_size);
         };
+        if (kExperts > kDistinct) {  // the same experts under their lowest numbers
+          for (int32_t& id : ids) id = id < kExperts && id >= 0 ? id % kDistinct : id;
+          const int32_t* const numbers = d_ids;
+          d_ids = pool.upload(ids);
+          const auto low = small_steps();
+          d_ids = numbers;
+          double worst = 0;
+          const double error = distance(reinterpret_cast<const float*>(low.data()), want, &worst);
+          ok(error < 1e-6 && worst < 1e-5, "an expert gives something else under a high number");
+        }
         double worst = 0, other_worst = 0, other = 0;
         const double error = distance(got, want, &worst);
         if (one_turn) {  // the general sum on the same experts
@@ -239,15 +249,29 @@ int main() {
           const uint16_t h = __half_as_ushort(__float2half_rn(got[i]));
           rounded += std::memcmp(&h, &halves[2 * i], 2) != 0;
         }
-        std::printf("width %d, %s signs, %3d rows: error %.4f %%, worst row %.4f %%, one turn against eight %.1e, "
-                    "%zu FP16 results wrong\n", inter, one_turn ? "shared" : "own   ", rows, 100 * error, 100 * worst, other_worst, rounded);
+        std::printf("width %d x %d, %s signs, %3d rows: error %.4f %%, worst row %.4f %%, one turn against %d %.1e, "
+                    "%zu FP16 results wrong\n", kH, inter, one_turn ? "shared" : "own   ", rows, 100 * error, 100 * worst, kTop,
+                    other_worst, rounded);
         ok(error < 1e-3 && worst < 2e-3, "too far from the small steps");
-        ok(other < 1e-6 && other_worst < 1e-5, "one turn gives something else than eight");
+        ok(other < 1e-6 && other_worst < 1e-5, "one turn gives something else than one per expert");
         ok(rounded == 0, "FP16 results are not the rounded FP32 ones");
       }
     }
   }
   for (int g = 1; g <= 8; ++g) ok(seen[g], "a number of rows per block was never tested");
+}
+
+}  // namespace
+
+int main() {
+  OnecatSession sess{};
+  OnecatStream stream{}, side{};
+  OnecatEvent there{};
+  ok(onecat_session_create(0, &sess) == ONECAT_OK, "session");
+  ok(onecat_stream_create(sess, 0, &stream) == ONECAT_OK && onecat_stream_create(sess, 0, &side) == ONECAT_OK, "stream");
+  ok(onecat_event_create(sess, false, &there) == ONECAT_OK, "event");
+  check({6144, 8, kDistinct, 0.0f, {512, 640, 768}}, sess, stream, side, there);
+  check({5120, 6, 384, 10.0f, {768}}, sess, stream, side, there);
   onecat_event_destroy(there);
   std::puts("PASS");
   return 0;

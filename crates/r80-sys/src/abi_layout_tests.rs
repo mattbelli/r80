@@ -62,6 +62,41 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatCommRmsNormDesc, recv_only),
     ),
     (
+        "OnecatCommSumDesc",
+        None,
+        size_of::<ffi::OnecatCommSumDesc>(),
+    ),
+    (
+        "OnecatCommSumDesc",
+        Some("part"),
+        offset_of!(ffi::OnecatCommSumDesc, part),
+    ),
+    (
+        "OnecatCommSumDesc",
+        Some("more"),
+        offset_of!(ffi::OnecatCommSumDesc, more),
+    ),
+    (
+        "OnecatCommSumDesc",
+        Some("out"),
+        offset_of!(ffi::OnecatCommSumDesc, out),
+    ),
+    (
+        "OnecatCommSumDesc",
+        Some("num_tokens"),
+        offset_of!(ffi::OnecatCommSumDesc, num_tokens),
+    ),
+    (
+        "OnecatCommSumDesc",
+        Some("hidden_size"),
+        offset_of!(ffi::OnecatCommSumDesc, hidden_size),
+    ),
+    (
+        "OnecatCommSumDesc",
+        Some("part_fp32"),
+        offset_of!(ffi::OnecatCommSumDesc, part_fp32),
+    ),
+    (
         "OnecatCommSandwichNormDesc",
         None,
         size_of::<ffi::OnecatCommSandwichNormDesc>(),
@@ -12320,6 +12355,11 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         "OnecatFp8TilesPart",
         Some("code"),
         offset_of!(ffi::OnecatFp8TilesPart, code),
+    ),
+    (
+        "OnecatFp8TilesPart",
+        Some("scales"),
+        offset_of!(ffi::OnecatFp8TilesPart, scales),
     ),
     (
         "OnecatGemmFp8TilesDesc",

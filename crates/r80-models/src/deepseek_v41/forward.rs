@@ -215,11 +215,11 @@ impl DeepseekV41Rank {
             if self.is_first_stage() {
                 ops_tensor::embedding_lookup_fp16(
                     DevicePtr::from_buf(&self.step_io.d_token_ids),
-                    self.embed_tokens,
+                    self.embed.rows,
                     DeviceMutPtr::from_buf(&self.d_block_in),
                     num_tokens,
                     self.hidden_size,
-                    self.vocab_size,
+                    self.embed.words,
                     stream,
                 )?;
                 if let Some(dv) = self.dsv41_vision.as_mut() {
@@ -318,7 +318,8 @@ impl DeepseekV41Rank {
             }
             self.run_experts_part(li, &step, !fuse_sum)?;
             let close_sums = self.close_sums_experts(li, &step);
-            let out_fp32 = close_sums || self.sum_experts(comm, num_tokens, stream)?;
+            let out_fp32 =
+                close_sums || self.sum_experts(comm, &self.layers[li].moe, num_tokens, stream)?;
             self.close_layer(li, &step, out_fp32, !close_sums)?;
             pacer.after_layer(li, stream)?;
         }

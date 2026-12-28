@@ -7,11 +7,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use tracing::info;
 
 use crate::auto_pack::PackSummary;
+use crate::fitq_folder::{FitqFolder, MANIFEST, RELEASED};
+use crate::pack_dflash2_int8::write_word_table;
 pub use crate::pack_dsv41_dspark::pack_deepseek_v41_dspark;
 use crate::pack_dsv41_fitq::{
     dsv41_padded_heads, emit_fitq_experts_streaming, layer_is_fitq, patch_dsv41_padded_config,
@@ -24,6 +26,8 @@ use crate::pack_dsv41_layers::{
     prepare_rep_fp32_entry, prepare_sharded_fp8_linear_entries, prepare_shared_expert_fp8_entries,
     write_sharded_entries_parallel,
 };
+use crate::pack_fitq::fitq_block_shard;
+use crate::pack_fitq2_experts::Fitq2Experts;
 use crate::pack_qwen4_aux::{
     packer_threads, row_slice_bytes, run_ordered_pipeline, write_ranks_parallel,
 };
@@ -134,6 +138,25 @@ pub fn compute_stage_layer_range(
     let counts = resolve_pp_partition(num_layers, pp_size, layer_split)?;
     let start: usize = counts[..stage].iter().sum();
     Ok((start, start + counts[stage]))
+}
+
+/// An optional file in a FITQ 2.0 folder with the numbers of the layers whose experts are packed in MXFP4 as released, to
+/// find out what their FITQ codes cost.
+pub(crate) const MXFP4_LAYERS: &str = "mxfp4_layers.txt";
+
+fn mxfp4_layers(model_dir: &Path, num_layers: usize) -> Result<Vec<usize>> {
+    let path = model_dir.join(MXFP4_LAYERS);
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    fs::read_to_string(&path)?
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let layer = s.parse().ok().filter(|l| *l < num_layers);
+            layer.with_context(|| format!("'{}': there is no layer '{s}'", path.display()))
+        })
+        .collect()
 }
 
 fn prepare_v41_rep_layer(
@@ -378,6 +401,15 @@ pub fn pack_deepseek_v41_stage(
         .or_else(|| text.get("num_experts"))
         .and_then(Value::as_u64)
         .unwrap_or(384) as usize;
+    let width = |key: &str, usual: usize| {
+        text.get(key)
+            .and_then(Value::as_u64)
+            .map_or(usual, |v| v as usize)
+    };
+    let (hidden, moe_inter) = (
+        width("hidden_size", 5120),
+        width("moe_intermediate_size", 2304),
+    );
     let tp = opts.tp_size;
     if !matches!(tp, 1..=4 | 8) {
         bail!("DeepSeek-V4.1 packer requires tp_size in {{1, 2, 3, 4, 8}} (got {tp})");
@@ -404,7 +436,20 @@ pub fn pack_deepseek_v41_stage(
         "packing DeepSeek-V4.1 PP stage to .1cw in parallel pure Rust"
     );
 
-    let store = RawSafetensorsStore::open(model_dir)?;
+    // A FITQ 2.0 folder holds the routed experts, its `released/` everything else as DeepSeek released it.
+    let released = model_dir.join(RELEASED);
+    let (fitq2, source) = if model_dir.join(MANIFEST).is_file() {
+        ensure!(
+            released.is_dir(),
+            "'{}' holds FITQ 2.0 experts, but no {RELEASED}/ with the other tensors as released",
+            model_dir.display()
+        );
+        (Some(FitqFolder::open(model_dir)?), released.as_path())
+    } else {
+        (None, model_dir)
+    };
+    let mxfp4_layers = mxfp4_layers(model_dir, num_layers)?;
+    let store = RawSafetensorsStore::open(source)?;
     let mut writers: Vec<StreamingOnecwWriter> = (0..tp)
         .map(|r| {
             StreamingOnecwWriter::create(
@@ -424,17 +469,22 @@ pub fn pack_deepseek_v41_stage(
 
     // Phase 1: Replicated tensors (bounded layer pipeline in strict layer order)
     if is_first {
-        let ek = store
-            .resolve_key(&["embed.weight", "model.embed_tokens.weight"])
-            .ok_or_else(|| anyhow::anyhow!("missing embed weight"))?;
-        emit_rep_fp16(
-            &mut writers,
-            &store,
-            &ek,
-            "embed_tokens.weight",
-            opts.checksum,
-        )?;
-        store.release_shard(&ek);
+        if fitq2.is_some() {
+            // The cards read their few rows per step from CPU RAM, which leaves more room for the experts.
+            write_word_table(model_dir, out_dir, hidden, opts.checksum)?;
+        } else {
+            let ek = store
+                .resolve_key(&["embed.weight", "model.embed_tokens.weight"])
+                .ok_or_else(|| anyhow::anyhow!("missing embed weight"))?;
+            emit_rep_fp16(
+                &mut writers,
+                &store,
+                &ek,
+                "embed_tokens.weight",
+                opts.checksum,
+            )?;
+            store.release_shard(&ek);
+        }
         if store
             .keys()
             .iter()
@@ -494,7 +544,19 @@ pub fn pack_deepseek_v41_stage(
         let entries =
             prepare_v41_non_expert_sharded_layer(&store, &lp, tp, orig_heads, pad_groups)?;
         write_sharded_entries_parallel(&mut writers, &entries, opts.checksum)?;
-        if layer_is_fitq(&store, &lp) {
+        if let Some(folder) = fitq2.as_ref().filter(|_| !mxfp4_layers.contains(&l)) {
+            let experts = Fitq2Experts {
+                folder,
+                layer: l,
+                hidden,
+                inter: moe_inter,
+                experts: num_experts,
+            };
+            let cuts = (0..tp)
+                .map(|r| fitq_block_shard(moe_inter, r, tp, l))
+                .collect::<Result<_>>()?;
+            experts.emit(&mut writers, &[cuts], false, opts.checksum)?;
+        } else if layer_is_fitq(&store, &lp) {
             emit_fitq_experts_streaming(&mut writers, &store, &lp, num_experts, l, opts.checksum)?;
         } else {
             emit_mxfp4_experts_streaming(&mut writers, &store, &lp, &lp, num_experts)?;
@@ -533,7 +595,7 @@ pub fn pack_deepseek_v41_stage(
     let replicated_bytes = stats.first().map_or(0, |s| s.replicated_bytes);
     let elapsed_s = t0.elapsed().as_secs_f64();
 
-    let stage_meta = json!({
+    let mut stage_meta = json!({
         "model_arch": arch,
         "model_dir": model_dir.display().to_string(),
         "pp_size": pp,
@@ -549,6 +611,10 @@ pub fn pack_deepseek_v41_stage(
         "pack_elapsed_s": (elapsed_s * 1000.0).round() / 1000.0,
         "copied_files": copied,
     });
+    if let Some(folder) = &fitq2 {
+        stage_meta["expert_weights_sha256"] = json!(folder.weights_sha256());
+        stage_meta["mxfp4_layers"] = json!(mxfp4_layers);
+    }
     fs::write(
         out_dir.join("stage_info.json"),
         serde_json::to_vec_pretty(&stage_meta)?,
@@ -566,7 +632,8 @@ pub fn pack_deepseek_v41_stage(
             &dspark_out,
             &DsparkPackOptions {
                 tp_size: tp,
-                embed_from: Some(model_dir.to_path_buf()),
+                // In a single stage the drafter looks up its words in the model's table.
+                embed_from: (pp > 1).then(|| source.to_path_buf()),
                 dedup_replicated: opts.dedup_replicated,
                 checksum: opts.checksum,
                 skip_verify: opts.skip_verify,

@@ -108,4 +108,9 @@ OnecatStatus launch_int8_qpn8_k2560(
     int32_t total_n, int32_t num_outs, int32_t m, float alpha, bool split_out,
     bool fused_ba, cudaStream_t cu_stream);
 
+// A matrix [n, k] in ONECAT_LAYOUT_FP8_BLOCK32_TILES, or some whole tiles of its rows, as FP16
+// [k][n].
+OnecatStatus launch_fp8_block32_tiles_unpack(const void* tiles, const float* scales, half* out,
+                                             int n, int k, cudaStream_t stream);
+
 }  // namespace onecat::sm70::fp8_detail

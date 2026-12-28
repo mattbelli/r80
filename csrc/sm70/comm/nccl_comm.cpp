@@ -727,6 +727,13 @@ OnecatStatus onecat_comm_all_reduce_rms_norm_q8(
   return onecat_comm_all_reduce_rms_norm_fp16(comm, desc, stream);
 }
 
+bool onecat_comm_has_q8_sums(OnecatComm, int32_t) { return false; }
+
+OnecatStatus onecat_comm_all_reduce_q8(OnecatComm, const OnecatCommSumDesc*, OnecatStream) {
+  onecat::detail::set_last_error("onecat_comm_all_reduce_q8 requires three SM80 ranks");
+  return ONECAT_ERR_UNSUPPORTED;
+}
+
 OnecatStatus onecat_comm_all_gather_positions(OnecatComm comm, int32_t* rows, int32_t num_rows, int32_t per_row,
                                               OnecatStream stream) {
   if (!comm || !rows || num_rows < 0 || per_row <= 0) {

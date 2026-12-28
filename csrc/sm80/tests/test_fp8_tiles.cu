@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Checks onecat_gemm_fp8_tiles against an FP64 product on the CPU: all operations, uneven
-// token counts, strides, repeatability. `test_fp8_tiles bench [tokens ...]` prints times of layer
-// shapes.
+// token counts, strides, repeatability. Codes with block scales (ONECAT_LAYOUT_FP8_BLOCK32_TILES)
+// have to give the same bits as ONECAT_LAYOUT_FP8_QPN8 in long steps.
+// `test_fp8_tiles bench [tokens ...]` prints times of layer shapes.
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -18,6 +19,8 @@
 #include <vector>
 
 #include "onecat/ops_fp8_tiles.h"
+#include "onecat/ops_gemm.h"
+#include "onecat/ops_moe.h"
 #include "onecat/runtime.h"
 #include "sm8_test_util.cuh"
 
@@ -34,6 +37,7 @@ struct Spec {
   int pad = 0;  // extra elements per row of input and output
   bool six = false;  // E2M3
   float loud = 1.0f;  // times the usual inputs
+  bool blocks = false;  // E4M3_BLOCK32
 };
 
 double six_value(uint8_t c) {
@@ -51,6 +55,7 @@ double code_value(uint8_t c) {
 struct Matrix {
   std::vector<uint8_t> file;   // blocks in file order
   std::vector<double> value;   // [n, k]
+  std::vector<float> scales;   // [n / 32, k / 32] with block scales
 };
 
 // Bytes of 64 numbers with their two scales.
@@ -94,6 +99,33 @@ Matrix make_matrix(int n, int k, uint32_t seed, bool six) {
   return m;
 }
 
+// Codes row by row with an FP32 scale per 32 rows and 32 columns. The scales of long steps are
+// powers of two: other ones round twice there.
+Matrix make_blocks(int n, int k, uint32_t seed, bool powers) {
+  Matrix m;
+  m.file.resize(size_t(n) * k);
+  m.value.resize(size_t(n) * k);
+  m.scales.resize(size_t(n) * k / 1024);
+  uint32_t rng = seed * 2654435761u + 1u;
+  std::vector<char> large(m.scales.size());
+  for (size_t b = 0; b < m.scales.size(); ++b) {
+    const uint32_t pick = next(rng) % 64;
+    large[b] = pick == 1;
+    m.scales[b] = std::ldexp(1.0f, pick == 0 ? -30 : pick == 1 ? -1 : int(pick % 10) - 17);
+    if (!powers && pick % 3 == 0) m.scales[b] *= 1.375f;
+  }
+  for (int r = 0; r < n; ++r)
+    for (int c = 0; c < k; ++c) {
+      const size_t at = size_t(r) * k + c, b = size_t(r / 32) * (k / 32) + c / 32;
+      uint8_t code = uint8_t(next(rng) >> 9);
+      if ((code & 0x7F) == 0x7F) code ^= 1;  // not a number
+      if (large[b]) code &= 0x8F;            // keeps the largest scale's weights small
+      m.file[at] = code;
+      m.value[at] = code_value(code) * m.scales[b];
+    }
+  return m;
+}
+
 int run_case(OnecatStream stream, const char* name, int m, const std::vector<Spec>& specs) {
   OnecatGemmFp8TilesDesc d{};
   d.m = m;
@@ -102,7 +134,9 @@ int run_case(OnecatStream stream, const char* name, int m, const std::vector<Spe
   std::vector<std::vector<half>> inputs, before;
   uint32_t rng = 99u + m;
   for (const Spec& s : specs) {
-    mats.push_back(make_matrix(s.n, s.k, 7u + unsigned(mats.size()) + s.k, s.six));
+    const uint32_t seed = 7u + unsigned(mats.size()) + s.k;
+    mats.push_back(s.blocks ? make_blocks(s.n, s.k, seed, false)
+                            : make_matrix(s.n, s.k, seed, s.six));
     const int64_t ldx = s.k + s.pad;
     std::vector<half> x(size_t(m) * ldx);
     for (auto& v : x) v = __float2half(gauss(rng) * 0.8f * s.loud);
@@ -119,8 +153,16 @@ int run_case(OnecatStream stream, const char* name, int m, const std::vector<Spe
     OnecatFp8TilesPart& q = d.parts[d.num_parts++];
     q.input = dev(x.data(), x.size() * 2);
     void* tiles = dev(mats.back().file.data(), mats.back().file.size());
-    const auto code = s.six ? ONECAT_FP8_TILES_E2M3 : ONECAT_FP8_TILES_E4M3;
-    check_ok(onecat_gemm_fp8_tiles_prepare(tiles, s.n, s.k, code, stream), "prepare");
+    auto code = s.six ? ONECAT_FP8_TILES_E2M3 : ONECAT_FP8_TILES_E4M3;
+    if (s.blocks) {
+      code = ONECAT_FP8_TILES_E4M3_BLOCK32;
+      q.scales = dev(mats.back().scales.data(), mats.back().scales.size() * 4);
+      own.push_back(std::make_unique<DevBuf>(mats.back().file.size()));
+      check_ok(onecat_gemm_fp8_tiles_from_rows(tiles, own.back()->p, s.n, s.k, stream), "rows");
+      tiles = own.back()->p;
+    } else {
+      check_ok(onecat_gemm_fp8_tiles_prepare(tiles, s.n, s.k, code, stream), "prepare");
+    }
     q.tiles = tiles;
     q.output = dev(y.data(), y.size() * 2);
     q.input_stride = ldx;
@@ -228,6 +270,60 @@ int run_case(OnecatStream stream, const char* name, int m, const std::vector<Spe
   return bad != 0;
 }
 
+// onecat_gemm_fp8 with the same weight in both orders. Steps of more than 256 tokens unpack the
+// tiles into the workspace, `room` rows at a time; without one they go through in parts of 256.
+int run_long(OnecatSession sess, OnecatStream stream, int m, int n, int k, int room) {
+  const Matrix a = make_blocks(n, k, 5u + n, true);
+  uint32_t rng = 3u + m;
+  std::vector<half> x(size_t(m) * k), got[2];
+  for (auto& v : x) v = __float2half(gauss(rng) * 0.8f);
+  DevBuf rows(a.file.size()), codes(a.file.size()), scales(a.scales.size() * 4), in(x.size() * 2);
+  DevBuf out(size_t(m) * n * 2), work(size_t(std::max(room, 1)) * k * 2);
+  rows.put(a.file.data());
+  scales.put(a.scales.data());
+  in.put(x.data());
+  auto read = [&](std::vector<half>& to) {
+    check_ok(onecat_stream_sync(stream), "sync");
+    to.resize(size_t(m) * n);
+    check_cuda(cudaMemcpy(to.data(), out.p, out.bytes, cudaMemcpyDeviceToHost), "read");
+  };
+  OnecatGemmFp8Desc d{};
+  d.input = in.p;
+  d.weight_codes = codes.p;
+  d.weight_scales = static_cast<const float*>(scales.p);
+  d.output = out.p;
+  d.workspace = room > 0 ? work.p : nullptr;
+  d.workspace_bytes = room > 0 ? work.bytes : 0;
+  d.m = m;
+  d.n = n;
+  d.k = k;
+  d.block_n = d.block_k = 32;
+  check_ok(onecat_gemm_fp8_tiles_from_rows(rows.p, codes.p, n, k, stream), "rows");
+  d.layout = ONECAT_LAYOUT_FP8_BLOCK32_TILES;
+  check_ok(onecat_gemm_fp8(sess, &d, stream), "tiles");
+  read(got[0]);
+  if (room > 0) {
+    check_ok(onecat_moe_fp8_qpn8_prepack(rows.p, codes.p, 1, n, k, stream), "qpn8");
+    d.layout = ONECAT_LAYOUT_FP8_QPN8;
+    check_ok(onecat_gemm_fp8(sess, &d, stream), "qpn8");
+  } else {
+    for (int at = 0; at < m; at += 256) {
+      OnecatGemmFp8TilesDesc t{};
+      t.m = std::min(256, m - at);
+      t.num_parts = 1;
+      t.parts[0] = {static_cast<half*>(in.p) + size_t(at) * k, codes.p,
+                    static_cast<half*>(out.p) + size_t(at) * n, 0, 0, n, k, ONECAT_FP8_TILES_PLAIN,
+                    ONECAT_DTYPE_FP16, 0, ONECAT_FP8_TILES_E4M3_BLOCK32, scales.p};
+      check_ok(onecat_gemm_fp8_tiles(&t, stream), "parts");
+    }
+  }
+  read(got[1]);
+  const bool same = std::memcmp(got[0].data(), got[1].data(), out.bytes) == 0;
+  std::printf("%s long       m=%-5d %d x %d, room for %d rows: %s\n", same ? "  " : "!!", m, n, k,
+              room, same ? "same bits" : "DIFFERENT");
+  return !same;
+}
+
 // Cycles through enough weight copies that every launch reads memory, not the L2 cache.
 void bench(OnecatStream stream, const char* name, const std::vector<Spec>& specs, int m) {
   size_t bytes = 0;
@@ -270,6 +366,16 @@ void bench(OnecatStream stream, const char* name, const std::vector<Spec>& specs
 Spec six(Spec s) {
   s.six = true;
   return s;
+}
+
+Spec blocks(Spec s) {
+  s.blocks = true;
+  return s;
+}
+
+int refused(const char* what, OnecatStatus have, OnecatStatus want) {
+  if (have != want) std::printf("!! %s: status %d instead of %d\n", what, int(have), int(want));
+  return have != want;
 }
 
 }  // namespace
@@ -327,13 +433,49 @@ int main(int argc, char** argv) {
                     {six({2048, 1536}), six({576, 1536, ONECAT_FP8_TILES_PLAIN, true}),
                      {128, 768, kPairs}, six({96, 704, kSwiglu}), {32, 64},
                      six({160, 512, ONECAT_FP8_TILES_PLAIN, false, true})});
+    if (m > 256) continue;
+    const auto kPlain = ONECAT_FP8_TILES_PLAIN;
+    bad += run_case(stream, "blocks", m, {blocks({1280, 5120}), blocks({512, 5120})});
+    bad += run_case(stream, "blocks one", m, {blocks({64, 1024})});
+    bad += run_case(stream, "blocks low", m, {blocks({4096, 64})});
+    bad += run_case(stream, "blocks pad", m,
+                    {blocks({1024, 4096, kPlain, false, false, 2048}),
+                     blocks({96, 704, kPlain, true, false, 8})});
+    bad += run_case(stream, "blocks ops", m,
+                    {blocks({640, 2048, kSwiglu, false, false, 8}), blocks({128, 768, kPairs, true}),
+                     blocks({160, 512, kPlain, false, true}), blocks({32, 64})});
   }
+  for (int m : {257, 640, 1024})
+    for (int room : {0, 32, 96, 1280}) bad += run_long(sess, stream, m, 1280, 1024, room);
+  bad += run_long(sess, stream, 1024, 5120, 3072, 5120);
   OnecatGemmFp8TilesDesc d{};
   d.m = 1;
   if (onecat_gemm_fp8_tiles(&d, stream) != ONECAT_ERR_INVALID_ARG) ++bad;
   if (onecat_gemm_fp8_tiles_prepare(nullptr, 32, 64, ONECAT_FP8_TILES_E4M3, stream) !=
       ONECAT_ERR_INVALID_ARG)
     ++bad;
+  {
+    DevBuf b(1 << 20);
+    const auto kBlock32 = ONECAT_FP8_TILES_E4M3_BLOCK32;
+    d.num_parts = 1;
+    d.parts[0] = {b.p, b.p, b.p, 0, 0, 32, 64, ONECAT_FP8_TILES_PLAIN, ONECAT_DTYPE_FP16, 0,
+                  kBlock32, b.p};
+    d.m = 257;
+    bad += refused("too many tokens", onecat_gemm_fp8_tiles(&d, stream), ONECAT_ERR_UNSUPPORTED);
+    d.m = 1;
+    d.parts[0].scales = nullptr;
+    bad += refused("no scales", onecat_gemm_fp8_tiles(&d, stream), ONECAT_ERR_INVALID_ARG);
+    d.parts[0].scales = b.p;
+    d.parts[1] = d.parts[0];
+    d.parts[1].code = ONECAT_FP8_TILES_E4M3;
+    d.num_parts = 2;
+    bad += refused("two kinds", onecat_gemm_fp8_tiles(&d, stream), ONECAT_ERR_INVALID_ARG);
+    char* const to = static_cast<char*>(b.p) + (1 << 19);
+    bad += refused("48 rows", onecat_gemm_fp8_tiles_from_rows(b.p, to, 48, 64, stream),
+                   ONECAT_ERR_INVALID_ARG);
+    bad += refused("in place", onecat_gemm_fp8_tiles_from_rows(b.p, b.p, 32, 64, stream),
+                   ONECAT_ERR_INVALID_ARG);
+  }
   std::printf(bad ? "[FAIL] test_fp8_tiles: %d problems\n" : "[PASS] test_fp8_tiles\n", bad);
   return bad ? 1 : 0;
 }

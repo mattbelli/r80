@@ -19,6 +19,8 @@ use sha2::{Digest, Sha256};
 use crate::st_reader::RawSafetensorsStore;
 
 pub(crate) const MANIFEST: &str = "fitq_manifest.json";
+/// The folder in a FITQ 2.0 folder with the tensors that stay as released.
+pub(crate) const RELEASED: &str = "released";
 const VERSION: u32 = 2;
 const TILE_ORDER: &str = "input_major";
 const SIGNATURE_KEY: &[u8] = b"\"signature\":\"";
@@ -296,8 +298,18 @@ pub(crate) mod tests {
         std::fs::write(path, out).unwrap();
     }
 
-    /// Writes a folder with one file per entry of `shards`. Every part is stored as bytes under its own name.
+    /// A folder with GLM's names, see [`write_folder_as`].
     pub(crate) fn write_folder(dir: &Path, shards: &[Vec<Tensor>]) {
+        write_folder_as(dir, shards, ["model.language_model.layers.", "mlp.experts"]);
+    }
+
+    /// Writes a folder with one file per entry of `shards`. Every part is stored as bytes under its own name. The
+    /// experts are called `{layers}{l}.{experts}.{e}`.
+    pub(crate) fn write_folder_as(
+        dir: &Path,
+        shards: &[Vec<Tensor>],
+        [layers, experts]: [&str; 2],
+    ) {
         let (mut records, mut sums, mut files) = (Map::new(), Map::new(), Vec::new());
         for (i, tensors) in shards.iter().enumerate() {
             let file = format!("model-{:05}-of-{:05}.safetensors", i + 1, shards.len());
@@ -322,8 +334,7 @@ pub(crate) mod tests {
             write_safetensors(&path, &stored);
             files.push(json!({"file": file, "bytes": path.metadata().unwrap().len()}));
         }
-        let names = json!({"layers": "model.language_model.layers.", "experts": "mlp.experts",
-            "embedding": "e", "head": "h"});
+        let names = json!({"layers": layers, "experts": experts, "embedding": "e", "head": "h"});
         let meta = json!({"names": names, "partial": null, "shards": files, "tensor_sha256": sums,
             "weights_sha256": "1".repeat(64), "signature": "0".repeat(64)});
         let text =

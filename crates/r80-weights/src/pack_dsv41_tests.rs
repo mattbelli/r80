@@ -9,7 +9,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde_json::{Value, json};
 
 use super::*;
+use crate::fitq_folder::tests::{Tensor, write_folder_as};
 use crate::onecw_writer::OnecwFile;
+use crate::pack_dflash2_int8::WORD_TABLE_FILE;
 
 struct TmpGuard(PathBuf);
 impl TmpGuard {
@@ -338,4 +340,159 @@ fn synthetic_dsv41_stage_and_dspark5_pack_tp2_pp2() {
         ds_f0.tensor("markov_head.weight").unwrap().shape,
         vec![4, 16]
     );
+}
+
+/// The experts of a layer in FITQ 2.0, two of width 256 for a hidden size of 128. Every matrix has a code of its own.
+fn fitq2_experts(l: usize, codes: [(&str, usize); 4]) -> Vec<Tensor> {
+    let signs = |name: String, n: usize| -> Tensor {
+        let record = json!({"kind": "signs", "shape": [n], "block": 128});
+        (name, record, vec![("bits", vec![0x5A; n / 8])])
+    };
+    let packed = |name: String,
+                  [rows, cols]: [usize; 2],
+                  sign_in: &str,
+                  (code, tile): (&str, usize)|
+     -> Tensor {
+        let record = json!({"kind": "packed", "shape": [rows, cols], "code": code, "unit": 0.13, "rot_in": 128,
+            "rot_out": 128, "sign_in": sign_in, "tile_order": "input_major"});
+        let parts = vec![
+            ("streams", vec![0x35; rows * cols / 256 * tile]),
+            ("s_row", f32b(&vec![0.02; rows])),
+            ("out_signs", vec![0x0F; rows / 8]),
+        ];
+        (name, record, parts)
+    };
+    let gate_up_in = format!("L{l}.in.ffn.experts.gate_up");
+    let mut out = vec![signs(gate_up_in.clone(), 128)];
+    for e in 0..2 {
+        let (x, down_in) = (
+            format!("layers.{l}.ffn.experts.{e}"),
+            format!("L{l}.in.ffn.experts.{e}.down"),
+        );
+        out.push(signs(down_in.clone(), 256));
+        out.push(packed(
+            format!("{x}.gate_up"),
+            [512, 128],
+            &gate_up_in,
+            codes[2 * e],
+        ));
+        out.push(packed(
+            format!("{x}.down"),
+            [128, 256],
+            &down_in,
+            codes[2 * e + 1],
+        ));
+    }
+    out
+}
+
+/// A folder as FITQ 2.0 writes it for DeepSeek-V4.1, with the released tensors in `released/`.
+fn fitq2_model(tag: &str, last_code: (&str, usize)) -> TmpGuard {
+    let dir = TmpGuard::new(tag);
+    let config = json!({"architectures": ["DeepseekV41ForCausalLM"], "num_hidden_layers": 2, "n_routed_experts": 2,
+        "hidden_size": 128, "moe_intermediate_size": 256, "quantization_config": {"quant_method": "fitq"}});
+    fs::write(dir.0.join("config.json"), config.to_string()).unwrap();
+    let codes = [("fq2", 64), ("fq3", 96), ("fq2p5", 80), last_code];
+    let shards = [fitq2_experts(0, codes), fitq2_experts(1, codes)];
+    write_folder_as(&dir.0, &shards, ["layers.", "ffn.experts"]);
+    let mut items = vec![
+        (
+            "embed.weight".into(),
+            "BF16",
+            vec![8, 128],
+            bf16(&[1.5; 1024]),
+        ),
+        ("norm.weight".into(), "BF16", vec![32], bf16(&[1.0; 32])),
+        ("head.weight".into(), "BF16", vec![8, 32], bf16(&[0.5; 256])),
+    ];
+    push_layer(&mut items, "layers.0");
+    push_layer(&mut items, "layers.1");
+    fs::create_dir(dir.0.join(RELEASED)).unwrap();
+    write_st(&dir.0.join(RELEASED).join("model.safetensors"), &items);
+    dir
+}
+
+fn pack_tp2(dir: &TmpGuard) -> Result<PackSummary> {
+    let opts = Dsv41PackOptions {
+        tp_size: 2,
+        pp_size: 1,
+        dedup_replicated: false,
+        ..Dsv41PackOptions::default()
+    };
+    pack_deepseek_v41_stage(&dir.0, &dir.0.join("out"), &opts)
+}
+
+#[test]
+fn fitq2_experts_come_from_the_folder_and_the_rest_from_released() {
+    let dir = fitq2_model("fitq2", ("fq4", 128));
+    pack_tp2(&dir).unwrap();
+    for rank in ["rank0.1cw", "rank1.1cw"] {
+        let file = OnecwFile::open(&dir.0.join("out").join(rank)).unwrap();
+        for l in 0..2 {
+            let meta = format!("layers.{l}.ffn.experts.fitq_meta");
+            let meta = file.read_tensor_bytes(&meta).unwrap().unwrap();
+            let meta: Vec<i32> = meta
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|w| i32::from_le_bytes(*w))
+                .collect();
+            // Width of a rank, a code per matrix, rotations of 128. Gate and up share their inputs' signs, and all
+            // experts those of down's outputs: then one rotation per token does for all of them.
+            assert_eq!(
+                (&meta[..8], meta[14]),
+                (&[128, 10, 10, 10, 128, 128, 128, 1][..], 1)
+            );
+            assert!(!file.has_tensor(&format!("layers.{l}.ffn.experts.w2.weight")));
+            assert!(file.has_tensor(&format!("layers.{l}.attn.wq_b.weight")));
+        }
+        // Half of every matrix: 512 tiles of gate and as many of up in 2 and 2.5 bits, 128 tiles of down in 3 and 4.
+        let bytes = |w: &str| {
+            file.tensor(&format!("layers.0.ffn.experts.fitq_{w}.trellis"))
+                .unwrap()
+                .nbytes
+        };
+        assert_eq!(
+            [bytes("w1"), bytes("w3"), bytes("w2")],
+            [64 * (64 + 80), 64 * (64 + 80), 64 * (96 + 128)]
+        );
+    }
+    // The word table is a file of its own for CPU RAM, and no card has a copy.
+    let words = OnecwFile::open(&dir.0.join("out").join(WORD_TABLE_FILE)).unwrap();
+    assert_eq!(words.tensor("embed_tokens.weight").unwrap().shape, [8, 128]);
+    let rows = words
+        .read_tensor_bytes("embed_tokens.weight")
+        .unwrap()
+        .unwrap();
+    assert_eq!(rows, 0x3E00u16.to_le_bytes().repeat(8 * 128));
+    let rank0 = OnecwFile::open(&dir.0.join("out/rank0.1cw")).unwrap();
+    assert!(!rank0.has_tensor("embed_tokens.weight"));
+    // For a comparison, a layer can keep its experts as released.
+    fs::write(dir.0.join("mxfp4_layers.txt"), "1\n").unwrap();
+    pack_tp2(&dir).unwrap();
+    let file = OnecwFile::open(&dir.0.join("out/rank0.1cw")).unwrap();
+    assert!(file.has_tensor("layers.0.ffn.experts.fitq_meta"));
+    assert!(!file.has_tensor("layers.1.ffn.experts.fitq_meta"));
+    assert!(file.has_tensor("layers.1.ffn.experts.w2.weight"));
+    let info: Value =
+        serde_json::from_slice(&fs::read(dir.0.join("out/stage_info.json")).unwrap()).unwrap();
+    assert_eq!(info["mxfp4_layers"], json!([1]));
+    assert_eq!(info["expert_weights_sha256"], json!("1".repeat(64)));
+}
+
+#[test]
+fn a_fitq2_folder_that_the_engine_cannot_run_is_refused() {
+    let error = |dir: &TmpGuard| format!("{:#}", pack_tp2(dir).unwrap_err());
+    let unknown_code = error(&fitq2_model("fq4p5", ("fq4p5", 144)));
+    assert!(
+        unknown_code.contains("no kernel for the code 'fq4p5'"),
+        "{unknown_code}"
+    );
+    let dir = fitq2_model("refused", ("fq4", 128));
+    fs::write(dir.0.join("mxfp4_layers.txt"), "0, 2").unwrap();
+    let no_layer = error(&dir);
+    assert!(no_layer.contains("there is no layer '2'"), "{no_layer}");
+    fs::remove_dir_all(dir.0.join(RELEASED)).unwrap();
+    let no_rest = error(&dir);
+    assert!(no_rest.contains("no released/"), "{no_rest}");
 }

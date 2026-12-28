@@ -167,6 +167,7 @@ onecat_add_test_if_exists(test_moe_fitq_relu2 "tests/test_moe_fitq_relu2")
 onecat_add_test_if_exists(test_comm_route_lane "tests/test_comm_route_lane")
 onecat_add_test_if_exists(test_ce_exchange "tests/test_ce_exchange")
 onecat_add_test_if_exists(test_sum8_norm "tests/test_sum8_norm")
+onecat_add_test_if_exists(test_sum8_plain "tests/test_sum8_plain")
 onecat_add_test_if_exists(test_gather_positions "tests/test_gather_positions")
 onecat_add_test_if_exists(test_chain_broadcast "tests/test_chain_broadcast")
 

@@ -12,6 +12,7 @@ use anyhow::{Context, Result, bail};
 use crate::auto_pack::HfPackOptions;
 use crate::format::{OnecwHeader, fnv1a_64};
 use crate::loader::WeightArena;
+use crate::pack_dsv41::MXFP4_LAYERS;
 
 const FNV1A_128_OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
 const FNV1A_128_PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
@@ -144,6 +145,7 @@ fn hash_model_dir(dir: &Path, h: &mut Fnv1a128) -> Result<()> {
             || l.ends_with(".gguf")
             || l.ends_with(".1cw")
             || l == "generation_config.json"
+            || l == MXFP4_LAYERS
         {
             files.push((name, p));
         }
@@ -659,6 +661,10 @@ mod tests {
         fs::write(model_dir.join("config.json"), br#"{"hidden_size":5120}"#).unwrap();
         assert_ne!(key.fingerprint().unwrap(), fp0);
         assert!(cache.lookup(&key).unwrap().is_none());
+        // Another choice of layers in MXFP4 is another pack.
+        let fp1 = key.fingerprint().unwrap();
+        fs::write(model_dir.join(MXFP4_LAYERS), "3 17").unwrap();
+        assert_ne!(key.fingerprint().unwrap(), fp1);
 
         assert_eq!(
             PackCache::resolve_root(Some(Path::new("/tmp/custom")), Some(Path::new("/home/u"))),

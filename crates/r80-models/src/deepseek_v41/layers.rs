@@ -172,6 +172,11 @@ impl Halves {
         rows as usize <= self.part_rows
     }
 
+    /// True when the rows that run now are all rows of the step.
+    pub(super) fn is_whole(&self) -> bool {
+        self.current.is_none()
+    }
+
     fn enter(&mut self, half: usize, split: i32) {
         self.current = Some(half);
         self.first_row = half * split as usize;
@@ -356,7 +361,7 @@ impl DeepseekV41Rank {
                 ops_mem::stream_wait_event(stream, &self.halves.summed[half])?;
                 self.run_experts_part(li, part, true)?;
                 out_fp32 = self.halves.send_sums(half, stream, |exchange| {
-                    self.sum_experts(part.comm, rows[half], exchange)
+                    self.sum_experts(part.comm, &self.layers[li].moe, rows[half], exchange)
                 })?;
             }
         }

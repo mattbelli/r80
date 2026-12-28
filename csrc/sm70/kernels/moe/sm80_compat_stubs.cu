@@ -34,6 +34,12 @@ OnecatStatus onecat_gemm_sm8_multi(OnecatSession /*sess*/,
   return ONECAT_ERR_UNSUPPORTED;
 }
 
+OnecatStatus onecat_gemm_fp8_tiles_from_rows(const void* /*codes*/, void* /*tiles*/, int32_t /*n*/,
+                                             int32_t /*k*/, OnecatStream /*stream*/) {
+  onecat::detail::set_last_error("onecat_gemm_fp8_tiles_from_rows requires SM80+ backend");
+  return ONECAT_ERR_UNSUPPORTED;
+}
+
 OnecatStatus onecat_gemm_fp8_tiles_int8_bytes(int32_t /*n*/, int32_t /*k*/, int32_t /*m*/,
                                               int32_t /*input_columns*/,
                                               size_t* /*weight_bytes*/, size_t* /*code_bytes*/) {

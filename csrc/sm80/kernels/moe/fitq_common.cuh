@@ -147,7 +147,7 @@ constexpr int64_t kSmallStepTokens = 64;
 
 // Small steps of experts with codes of their own run in one launch (fitq_flow.cuh).
 inline bool in_one_launch(int64_t tokens, int64_t hidden, bool is_decode, int32_t code) {
-  return is_decode && tokens <= kSmallStepTokens && hidden == 6144 &&
+  return is_decode && tokens <= kSmallStepTokens && served_top_k(hidden) != 0 &&
          code == static_cast<int32_t>(Code::kPerExpert);
 }
 
@@ -323,7 +323,7 @@ OnecatStatus dispatch_mixed_gemm(int hidden, int intermediate, bool down, bool i
                                  const GemmParams& p, int64_t max_tiles, int dev, cudaStream_t stream);
 
 // Gate, up, the activation and down of a small step in one launch.
-OnecatStatus launch_flow(int64_t tokens, int intermediate, const FlowParams& f, cudaStream_t stream);
+OnecatStatus launch_flow(int64_t tokens, int hidden, int intermediate, const FlowParams& f, cudaStream_t stream);
 
 }  // namespace detail
 }  // namespace onecat::fitq

@@ -14,7 +14,7 @@ use tracing::info;
 
 use crate::LinearWeight;
 use crate::blocks::{
-    LmHeadConfig, LmHeadWeight, StepDeviceStaging, StepStagingConfig, UnifiedLmHead,
+    LmHeadConfig, LmHeadWeight, StepDeviceStaging, StepStagingConfig, UnifiedLmHead, WordTable,
     resolve_max_batch,
 };
 
@@ -140,9 +140,7 @@ impl DeepseekV41Rank {
         let block_size = plan.block_size as i32;
 
         // Stage boundary weights
-        let embed_tokens = arena
-            .get_opt("embed_tokens.weight")
-            .map_or(DevicePtr::null(), |(_, p)| DevicePtr::from_raw(p));
+        let embed = WordTable::of_pack(&arena, model_cfg)?;
         let final_norm = arena
             .get_opt("norm.weight")
             .map_or(DevicePtr::null(), |(_, p)| DevicePtr::from_raw(p));
@@ -648,6 +646,10 @@ impl DeepseekV41Rank {
             export_topk,
             export_cand_blocks,
             qpn8_prepacked_count,
+            tile_layers = layers
+                .iter()
+                .filter(|l| l.wq_a.as_fp8_tiles().is_some())
+                .count(),
             "initialized exact DeepseekV41Rank (INT8+DCP+Ring+L20Prune)"
         );
 
@@ -709,7 +711,7 @@ impl DeepseekV41Rank {
             usable_kv_blocks,
             dummy_kv_block,
             phys_dummy_kv_block,
-            embed_tokens,
+            embed,
             final_norm,
             lm_head,
             step_io,
@@ -787,6 +789,7 @@ impl DeepseekV41Rank {
             ev_shared_done,
             _owned_bias_vl: owned_bias_vl,
             halves,
+            sum8: super::sums::wanted_in_8_bits(),
             step_image_runs: Vec::new(),
             dsv41_vision,
             layer_profiler: LayerProfiler::new_if_enabled(sess, rank, end_layer - start_layer)?,

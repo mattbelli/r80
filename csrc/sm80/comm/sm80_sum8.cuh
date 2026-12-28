@@ -79,54 +79,109 @@ __device__ __forceinline__ void load16(const uint4* at, float (&v)[kLaneNumbers]
   unpack_u4_to_f8(b, v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15]);
 }
 
-/// What the end of a block needs to know about its rows of `width` numbers.
-struct NormParams {
-  uint4* hidden;        // [rows, width] FP16: this rank's part of the sum, later the normed stream
+/// Adds the numbers of two packs to `v`.
+__device__ __forceinline__ void add16(uint4 a, uint4 b, float (&v)[kLaneNumbers]) {
+  add_u4_to_f8(a, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
+  add_u4_to_f8(b, v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15]);
+}
+
+// What surrounds a sum of rows of `width` numbers: `load` reads this rank's part of a row, `close` ends the row with the sum. What `close`
+// reads comes from `before`, so that the small exchange can load it while it waits for the peers. A block handles one row, 16 numbers per
+// lane, and every rank gets the same bits from the same sums. `room` is where the sums end up: rows of `width` FP16 numbers.
+
+__device__ __forceinline__ size_t lane_at(size_t row, int width) {
+  return row * static_cast<size_t>(width >> 3) + static_cast<size_t>(threadIdx.x) * 2u;
+}
+
+/// The end of a block: adds the sum to the residual stream and leaves the stream, normed, where this rank's part was.
+struct NormStep {
+  uint4* hidden;        // [rows, width] FP16
   uint4* residual;      // [rows, width] FP16 or null
   const uint4* weight;  // [width] FP16
   int32_t width;
   float eps;
   float weight_bias;
+
+  struct Before {
+    uint4 r0, r1, w0, w1;
+  };
+
+  uint4* room() const { return hidden; }
+  /// The same from row `first` on.
+  NormStep from(size_t first) const {
+    NormStep s = *this;
+    s.hidden += first * (width >> 3);
+    if (residual != nullptr) s.residual += first * (width >> 3);
+    return s;
+  }
+  __device__ __forceinline__ void load(size_t row, float (&v)[kLaneNumbers]) const { load16(hidden + lane_at(row, width), v); }
+  __device__ __forceinline__ Before before(size_t row) const {
+    Before e{};
+    if (residual != nullptr) {
+      e.r0 = residual[lane_at(row, width)];
+      e.r1 = residual[lane_at(row, width) + 1u];
+    }
+    e.w0 = weight[threadIdx.x * 2u];
+    e.w1 = weight[threadIdx.x * 2u + 1u];
+    return e;
+  }
+  __device__ __forceinline__ void close(size_t row, const Before& e, float (&v)[kLaneNumbers]) const {
+    const size_t at = lane_at(row, width);
+    if (residual != nullptr) add16(e.r0, e.r1, v);
+    const uint4 h0 = pack_f8_to_u4(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
+    const uint4 h1 = pack_f8_to_u4(v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15]);
+    if (residual != nullptr) {
+      residual[at] = h0;
+      residual[at + 1u] = h1;
+    }
+    const float squares = block_reduce_sum(sum_sq_u4(h0) + sum_sq_u4(h1));
+    const float inv_rms = rsqrtf(squares / static_cast<float>(width) + eps);
+    hidden[at] = norm_scale_u4(h0, e.w0, inv_rms, weight_bias);
+    hidden[at + 1u] = norm_scale_u4(h1, e.w1, inv_rms, weight_bias);
+  }
 };
 
-/// What `close_row` reads: the residual stream and the weights of this lane. The small exchange loads it while it waits for the peers.
-struct RowEnd {
-  uint4 r0, r1, w0, w1;
+/// Nothing but the sum, for models whose next step is not a norm. This rank's part may be FP32, and may come in two pieces.
+template <bool kPartFp32>
+struct PlainStep {
+  const void* part;   // [rows, width] FP16 or FP32
+  const uint4* more;  // [rows, width] FP16, belongs to the part as well, or null
+  uint4* out;         // [rows, width] FP16, may be `part` if that is FP16
+  int32_t width;
+
+  struct Before {};
+
+  uint4* room() const { return out; }
+  PlainStep from(size_t first) const {
+    PlainStep s = *this;
+    s.part = static_cast<const char*>(part) + first * width * (kPartFp32 ? 4u : 2u);
+    if (more != nullptr) s.more += first * (width >> 3);
+    s.out += first * (width >> 3);
+    return s;
+  }
+  __device__ __forceinline__ void load(size_t row, float (&v)[kLaneNumbers]) const {
+    const size_t at = lane_at(row, width);
+    if constexpr (kPartFp32) {
+      const float4* const from = static_cast<const float4*>(part) + at * 2u;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const float4 f = from[i];
+        v[4 * i] = f.x;
+        v[4 * i + 1] = f.y;
+        v[4 * i + 2] = f.z;
+        v[4 * i + 3] = f.w;
+      }
+    } else {
+      load16(static_cast<const uint4*>(part) + at, v);
+    }
+    if (more != nullptr) add16(more[at], more[at + 1u], v);
+  }
+  __device__ __forceinline__ Before before(size_t) const { return {}; }
+  __device__ __forceinline__ void close(size_t row, const Before&, float (&v)[kLaneNumbers]) const {
+    const size_t at = lane_at(row, width);
+    out[at] = pack_f8_to_u4(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
+    out[at + 1u] = pack_f8_to_u4(v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15]);
+  }
 };
-
-__device__ __forceinline__ size_t lane_at(const NormParams& p, size_t row) {
-  return row * static_cast<size_t>(p.width >> 3) + static_cast<size_t>(threadIdx.x) * 2u;
-}
-
-__device__ __forceinline__ RowEnd load_end(const NormParams& p, size_t row) {
-  RowEnd e{};
-  if (p.residual != nullptr) {
-    e.r0 = p.residual[lane_at(p, row)];
-    e.r1 = p.residual[lane_at(p, row) + 1u];
-  }
-  e.w0 = p.weight[threadIdx.x * 2u];
-  e.w1 = p.weight[threadIdx.x * 2u + 1u];
-  return e;
-}
-
-/// Adds the numbers of this lane to the residual stream and leaves the stream, normed, in `hidden`. A block handles one row, so
-/// every rank gets the same bits from the same sums.
-__device__ __forceinline__ void close_row(const NormParams& p, size_t row, const RowEnd& e, float (&v)[kLaneNumbers]) {
-  const size_t at = lane_at(p, row);
-  if (p.residual != nullptr) {
-    add_u4_to_f8(e.r0, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
-    add_u4_to_f8(e.r1, v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15]);
-  }
-  const uint4 h0 = pack_f8_to_u4(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
-  const uint4 h1 = pack_f8_to_u4(v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15]);
-  if (p.residual != nullptr) {
-    p.residual[at] = h0;
-    p.residual[at + 1u] = h1;
-  }
-  const float squares = block_reduce_sum(sum_sq_u4(h0) + sum_sq_u4(h1));
-  const float inv_rms = rsqrtf(squares / static_cast<float>(p.width) + p.eps);
-  p.hidden[at] = norm_scale_u4(h0, e.w0, inv_rms, p.weight_bias);
-  p.hidden[at + 1u] = norm_scale_u4(h1, e.w1, inv_rms, p.weight_bias);
-}
 
 }  // namespace onecat::comm::sum8

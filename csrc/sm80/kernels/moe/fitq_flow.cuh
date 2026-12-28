@@ -371,9 +371,9 @@ __device__ __forceinline__ void open_row(const FlowParams& f, const FlowTile& ti
     *reinterpret_cast<FlowInputFit*>(row + kIntermediate) = FlowInputFit{static_cast<float>(sum), amax / 127.0f};
 }
 
-template <int kIntermediate, int kParts>
+template <int kHidden, int kIntermediate, int kParts>
 struct Flow {
-  static constexpr int kHidden = 6144;
+  static constexpr int kHiddenDim = kHidden;
   template <Code C>
   using GateUp = FlowShape<kHidden, kParts, kIntermediate, false, C>;
   template <Code C>
@@ -408,9 +408,9 @@ __device__ __forceinline__ void with_code(int64_t trellis, Work&& work) {
 }
 
 // Outputs of down: block `item % kDownBlocks` of the tile that opened as number item / kDownBlocks.
-template <int kIntermediate, int kParts>
+template <int kHidden, int kIntermediate, int kParts>
 __device__ __forceinline__ void flow_down(const FlowParams& f, int64_t item, uint32_t smem) {
-  using F = Flow<kIntermediate, kParts>;
+  using F = Flow<kHidden, kIntermediate, kParts>;
   __shared__ FlowOpened tile;
   const int tid = static_cast<int>(threadIdx.x), lane = tid & 31, row = tid >> 2;
   // Many blocks wait for the same few places, so one thread of each looks, and not all the time.
@@ -439,7 +439,7 @@ __device__ __forceinline__ void flow_down(const FlowParams& f, int64_t item, uin
     each_row<S>(acc, it.rows, [&](int r, const int (&sum)[S::kTiles][2]) {
       const FlowInputFit in = fresh(reinterpret_cast<const FlowInputFit*>(row_at(r) + kIntermediate));
       const float offset = S::Spec::kCentre * in.sum, scale = __fmul_rn(in.scale, f.down_unit);
-      float* const out = f.out + (first + r) * F::kHidden + out_col;
+      float* const out = f.out + (first + r) * F::kHiddenDim + out_col;
 #pragma unroll
       for (int j = 0; j < S::kTiles; ++j)
 #pragma unroll
@@ -450,10 +450,10 @@ __device__ __forceinline__ void flow_down(const FlowParams& f, int64_t item, uin
 }
 
 // Sums of gate or up of one tile over a part of the inputs. The last blocks of a tile open it.
-template <int kIntermediate, int kParts>
+template <int kHidden, int kIntermediate, int kParts>
 __device__ __forceinline__ void flow_gate_up(const FlowParams& f, const FlowTile& tile, int64_t item,
                                              uint32_t smem, float* values) {
-  using F = Flow<kIntermediate, kParts>;
+  using F = Flow<kHidden, kIntermediate, kParts>;
   const int tid = static_cast<int>(threadIdx.x), lane = tid & 31, row = tid >> 2;
   int rest = static_cast<int>(item % F::kGateUpBlocks);
   const int part = rest / (2 * F::kColBlocks);
@@ -462,7 +462,7 @@ __device__ __forceinline__ void flow_gate_up(const FlowParams& f, const FlowTile
   const int64_t trellis = up ? tile.up : tile.gate;
   const FlowItem it{trellis, tile.rows, rest % F::kColBlocks, part, missing_blocks(trellis)};
   if (it.column_block >= F::kColBlocks - it.missing) return;
-  const auto row_at = [&](int r) { return f.in + int64_t(tile.tokens >> (8 * r) & 255) * op_row_bytes(F::kHidden); };
+  const auto row_at = [&](int r) { return f.in + int64_t(tile.tokens >> (8 * r) & 255) * op_row_bytes(F::kHiddenDim); };
   const int out_col = (it.column_block * 8 + 2 * (tid >> 5)) * 16 + (lane >> 2);
   with_code(it.trellis, [&](auto code) {
     using S = typename F::template GateUp<decltype(code)::value>;
@@ -486,7 +486,7 @@ __device__ __forceinline__ void flow_gate_up(const FlowParams& f, const FlowTile
   __threadfence();
   __syncthreads();
   if (tid < 9) facts.parts[tid] = f.pointers[int64_t(tile.expert) * 9 + tid];
-  if (tid < it.rows) facts.in[tid] = *reinterpret_cast<const FlowInputFit*>(row_at(tid) + F::kHidden);
+  if (tid < it.rows) facts.in[tid] = *reinterpret_cast<const FlowInputFit*>(row_at(tid) + F::kHiddenDim);
   if (tid == 127) finished = atomicAdd(done, 1) + 1;
   __syncthreads();
   const int r = blocks - finished;
@@ -520,9 +520,9 @@ __device__ __forceinline__ void flow_gate_up(const FlowParams& f, const FlowTile
 }
 
 // Seven blocks of up to 72 registers per thread fit an SM.
-template <int kIntermediate, int kParts>
-__global__ void __launch_bounds__(Flow<kIntermediate, kParts>::kThreads, 7) fitq_flow_kernel(FlowParams f) {
-  using F = Flow<kIntermediate, kParts>;
+template <int kHidden, int kIntermediate, int kParts>
+__global__ void __launch_bounds__(Flow<kHidden, kIntermediate, kParts>::kThreads, 7) fitq_flow_kernel(FlowParams f) {
+  using F = Flow<kHidden, kIntermediate, kParts>;
   extern __shared__ __align__(16) unsigned char gemm_shared[];
   const uint32_t smem = smem_address(gemm_shared);
   const int64_t block = blockIdx.x;
@@ -530,9 +530,9 @@ __global__ void __launch_bounds__(Flow<kIntermediate, kParts>::kThreads, 7) fitq
   const FlowTile tile = f.tiles[min(block / F::kGateUpBlocks, int64_t(f.max_tiles) - 1)];
   const int64_t tiles = f.header[0], gate_up_blocks = tiles * F::kGateUpBlocks;
   if (block < gate_up_blocks) {
-    flow_gate_up<kIntermediate, kParts>(f, tile, block, smem, reinterpret_cast<float*>(gemm_shared));
+    flow_gate_up<kHidden, kIntermediate, kParts>(f, tile, block, smem, reinterpret_cast<float*>(gemm_shared));
   } else if (block < gate_up_blocks + tiles * F::kDownBlocks) {
-    flow_down<kIntermediate, kParts>(f, block - gate_up_blocks, smem);
+    flow_down<kHidden, kIntermediate, kParts>(f, block - gate_up_blocks, smem);
   }
 }
 

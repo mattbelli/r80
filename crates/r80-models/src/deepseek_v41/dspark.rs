@@ -170,7 +170,7 @@ impl DeepseekV41Rank {
             DeviceMutPtr::from_buf(&self.d_block_in),
             t,
             self.hidden_size,
-            self.vocab_size,
+            self.embed.words,
             stream,
         )?;
         ops_mhc::hc_init_fp32(
@@ -268,15 +268,8 @@ impl DeepseekV41Rank {
             )?;
             let fuse_ll_ar_mhc = self.can_fuse_ll_ar_mhc(tp_comm, t);
             let fused_ar_comm = fuse_ll_ar_mhc.then_some(tp_comm).flatten();
-            if self.tp_size > 1 && !fuse_ll_ar_mhc {
-                ops_comm::all_reduce(
-                    require_comm(tp_comm, "DSpark5 attn all_reduce")?,
-                    DevicePtr::from_buf(&self.d_block_out_fp16),
-                    DeviceMutPtr::from_buf(&self.d_block_out_fp16),
-                    hidden_elems,
-                    OnecatDtype::ONECAT_DTYPE_FP16,
-                    stream,
-                )?;
+            if !fuse_ll_ar_mhc {
+                self.sum_attention(tp_comm, t, stream)?;
             }
 
             self.run_mhc_transition(

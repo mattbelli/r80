@@ -22,7 +22,7 @@ use super::fitq::{ExpertWeights, Mxfp4ExpertWeights, bind_fitq_layer};
 use super::types::{
     CompressorWeights, DSV41_CAND_SOURCE_LAYER, DeepseekV41Layer, MhcWeights, MlaIndexerWeights,
     MoeWeights, dsv41_compress_ratio, dsv41_is_index_source, dsv41_is_kv_source,
-    dsv41_kv_source_of, dsv41_uses_cand_pruning, prepack_fp8_qpn8_in_place,
+    dsv41_kv_source_of, dsv41_uses_cand_pruning, prepack_fp8_in_place,
 };
 
 pub(super) struct StageKvTopology {
@@ -399,33 +399,33 @@ pub(super) fn prepack_stage_weights(
     let mut qpn8_prepacked_count = 0usize;
 
     for layer in layers {
-        if prepack_fp8_qpn8_in_place(&mut layer.wq_a, d_workspace, stream)? {
+        if prepack_fp8_in_place(&mut layer.wq_a, d_workspace, stream)? {
             qpn8_prepacked_count += 1;
         }
-        if prepack_fp8_qpn8_in_place(&mut layer.wq_b, d_workspace, stream)? {
+        if prepack_fp8_in_place(&mut layer.wq_b, d_workspace, stream)? {
             qpn8_prepacked_count += 1;
         }
-        if prepack_fp8_qpn8_in_place(&mut layer.wkv, d_workspace, stream)? {
+        if prepack_fp8_in_place(&mut layer.wkv, d_workspace, stream)? {
             qpn8_prepacked_count += 1;
         }
-        if can_qpn8_wo_a && prepack_fp8_qpn8_in_place(&mut layer.wo_a, d_workspace, stream)? {
+        if can_qpn8_wo_a && prepack_fp8_in_place(&mut layer.wo_a, d_workspace, stream)? {
             qpn8_prepacked_count += 1;
         }
-        if prepack_fp8_qpn8_in_place(&mut layer.wo_b, d_workspace, stream)? {
+        if prepack_fp8_in_place(&mut layer.wo_b, d_workspace, stream)? {
             qpn8_prepacked_count += 1;
         }
-        if prepack_fp8_qpn8_in_place(&mut layer.moe.shared_gate_up, d_workspace, stream)? {
+        if prepack_fp8_in_place(&mut layer.moe.shared_gate_up, d_workspace, stream)? {
             qpn8_prepacked_count += 1;
         }
-        if prepack_fp8_qpn8_in_place(&mut layer.moe.shared_down, d_workspace, stream)? {
+        if prepack_fp8_in_place(&mut layer.moe.shared_down, d_workspace, stream)? {
             qpn8_prepacked_count += 1;
         }
         if let Some(idx) = &mut layer.indexer {
-            if prepack_fp8_qpn8_in_place(&mut idx.wq_b, d_workspace, stream)? {
+            if prepack_fp8_in_place(&mut idx.wq_b, d_workspace, stream)? {
                 qpn8_prepacked_count += 1;
             }
             if let Some(wk) = &mut idx.wk
-                && prepack_fp8_qpn8_in_place(wk, d_workspace, stream)?
+                && prepack_fp8_in_place(wk, d_workspace, stream)?
             {
                 qpn8_prepacked_count += 1;
             }

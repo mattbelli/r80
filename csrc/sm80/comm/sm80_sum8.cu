@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// 1CatRT 2.0.0 — Sum over three cards in 8 bits, residual add and RMS norm, for cards that only PCIe joins.
+// 1CatRT 2.0.0 — Sum over three cards in 8 bits, alone or with residual add and RMS norm, for cards that only PCIe joins.
 //
 // Small steps go through one kernel that stores into the other cards. A card that stores into two others at the same time gets less than a
 // GB/s to each (bench of 12-26 on three A100s: 5.5 GB/s over 4 lanes and 15 to 19 over 16 when it stores into one), so every rank sends to
@@ -36,7 +36,6 @@ constexpr int kPushRows = 126;
 constexpr int kPlaces = 2;  // of a tile in a stage: what the rank waits for first, and the sum if that comes later
 
 struct PushParams {
-  NormParams norm;
   uint4* inbox[3];   // `ll_ar_buf[0]` of every rank: three stages of `kRing3StagePacks`
   uint32_t* state;   // stage of this call, blocks that have started, packs used in each stage
   int32_t self;
@@ -72,15 +71,16 @@ __device__ __forceinline__ Packed receive(const uint4* tile, int lane) {
 
 // One block per row, one warp per tile. The stages and their counters are those of `ring3_allreduce_sm80_kernel`, so calls of both may
 // follow each other in any order.
-__global__ __launch_bounds__(1024, 1) void sum8_push_rms_norm_kernel(const PushParams p) {
+template <class Step>
+__global__ __launch_bounds__(1024, 1) void sum8_push_kernel(const Step step, const PushParams p) {
   const int lane = static_cast<int>(threadIdx.x) & 31, tile = static_cast<int>(threadIdx.x) >> 5;
   const int tiles = static_cast<int>(blockDim.x) >> 5, row = static_cast<int>(blockIdx.x);
   const uint32_t stage = ld_global_cv_u32(p.state);
   const uint32_t old = stage == 0u ? 2u : stage - 1u;
   const int old_packs = static_cast<int>(ld_global_cv_u32(p.state + 2u + old));
   float v[kLaneNumbers];
-  load16(p.norm.hidden + lane_at(p.norm, static_cast<size_t>(row)), v);
-  const RowEnd end = load_end(p.norm, static_cast<size_t>(row));
+  step.load(static_cast<size_t>(row), v);
+  const typename Step::Before before = step.before(static_cast<size_t>(row));
   __syncthreads();
   if (threadIdx.x == 0) atomicAdd(p.state + 1u, 1u);
 
@@ -96,8 +96,8 @@ __global__ __launch_bounds__(1024, 1) void sum8_push_rms_norm_kernel(const PushP
   const uint4 empty = make_uint4(0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);
   uint4* const mine = inbox_of(p, p.self);
   uint4* const used = mine + static_cast<size_t>(old) * kRing3StagePacks;
-  const int step = static_cast<int>(gridDim.x * blockDim.x);
-  for (int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x); i < old_packs; i += step) st_cg_v4_u32(used + i, empty);
+  const int stride = static_cast<int>(gridDim.x * blockDim.x);
+  for (int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x); i < old_packs; i += stride) st_cg_v4_u32(used + i, empty);
 
   Packed sum = receive(mine + at, lane);
   if (hop == 0) {
@@ -109,7 +109,7 @@ __global__ __launch_bounds__(1024, 1) void sum8_push_rms_norm_kernel(const PushP
     if (hop == 1) sum = receive(mine + at + kTilePacks, lane);
   }
   unpack<false>(sum, v);
-  close_row(p.norm, static_cast<size_t>(row), end, v);
+  step.close(static_cast<size_t>(row), before, v);
 
   if (blockIdx.x == 0 && threadIdx.x == 0) {
     // Blocks that start late still have to read the number of this stage.
@@ -161,44 +161,48 @@ __device__ __forceinline__ ShareRow share_row(const TwoShares& s) {
 }
 
 // This rank's part of the rows that others own, packed.
-__global__ __launch_bounds__(1024, 1) void sum8_pack_rows_kernel(const uint4* __restrict__ hidden, const TwoShares s, int width) {
+template <class Step>
+__global__ __launch_bounds__(1024, 1) void sum8_pack_rows_kernel(const Step step, const TwoShares s) {
   const ShareRow mine = share_row(s);
   float v[kLaneNumbers];
-  load16(hidden + mine.row * (width >> 3) + threadIdx.x * 2u, v);
-  store_row(mine.message, mine.r, width, pack(v));
+  step.load(mine.row, v);
+  store_row(mine.message, mine.r, step.width, pack(v));
 }
 
 // This rank's part of rows that a second rank owns, with the part of a third one added.
-__global__ __launch_bounds__(1024, 1) void sum8_join_rows_kernel(const uint4* __restrict__ hidden, const uint4* __restrict__ part,
-                                                                 uint4* __restrict__ out, int first, int width) {
-  const size_t r = blockIdx.x, row = static_cast<size_t>(first) + r;
+template <class Step>
+__global__ __launch_bounds__(1024, 1) void sum8_join_rows_kernel(const Step step, const uint4* __restrict__ part, uint4* __restrict__ out,
+                                                                 int first) {
+  const size_t r = blockIdx.x;
   float v[kLaneNumbers];
-  load16(hidden + row * (width >> 3) + threadIdx.x * 2u, v);
-  unpack<true>(load_row(part, r, width), v);
-  store_row(out, r, width, pack(v));
+  step.load(static_cast<size_t>(first) + r, v);
+  unpack<true>(load_row(part, r, step.width), v);
+  store_row(out, r, step.width, pack(v));
 }
 
 // The rows that this rank owns: sums them, writes the sums to `out` and finishes the rows. The parts of the others come in two messages, or
 // in one that has both.
-__global__ __launch_bounds__(1024, 1) void sum8_own_rows_kernel(const NormParams p, const uint4* __restrict__ part,
+template <class Step>
+__global__ __launch_bounds__(1024, 1) void sum8_own_rows_kernel(const Step step, const uint4* __restrict__ part,
                                                                 const uint4* __restrict__ second, uint4* __restrict__ out, int first) {
   const size_t r = blockIdx.x, row = static_cast<size_t>(first) + r;
   float v[kLaneNumbers];
-  load16(p.hidden + lane_at(p, row), v);
-  unpack<true>(load_row(part, r, p.width), v);
-  if (second != nullptr) unpack<true>(load_row(second, r, p.width), v);
+  step.load(row, v);
+  unpack<true>(load_row(part, r, step.width), v);
+  if (second != nullptr) unpack<true>(load_row(second, r, step.width), v);
   const Packed sum = pack(v);
-  store_row(out, r, p.width, sum);
+  store_row(out, r, step.width, sum);
   unpack<false>(sum, v);
-  close_row(p, row, load_end(p, row), v);
+  step.close(row, step.before(row), v);
 }
 
 // The rows of the other two ranks, from the sums that they sent.
-__global__ __launch_bounds__(1024, 1) void sum8_peer_rows_kernel(const NormParams p, const TwoShares s) {
+template <class Step>
+__global__ __launch_bounds__(1024, 1) void sum8_peer_rows_kernel(const Step step, const TwoShares s) {
   const ShareRow mine = share_row(s);
   float v[kLaneNumbers];
-  unpack<false>(load_row(mine.message, mine.r, p.width), v);
-  close_row(p, mine.row, load_end(p, mine.row), v);
+  unpack<false>(load_row(mine.message, mine.r, step.width), v);
+  step.close(mine.row, step.before(mine.row), v);
 }
 
 #define SUM8_CHECK(expr)                       \
@@ -207,12 +211,13 @@ __global__ __launch_bounds__(1024, 1) void sum8_peer_rows_kernel(const NormParam
     if (st_ != ONECAT_OK) return st_;          \
   } while (0)
 
-// Rows `first..first + rows`, more than `kPushRows`: every rank owns a third.
+// The first `rows` rows of `step`, more than `kPushRows`: every rank owns a third.
+template <class Step>
 class LargeSum {
  public:
-  LargeSum(P2PGroup& g, int self, const NormParams& p, int first, int rows, cudaStream_t stream)
-      : g_(g), self_(self), p_(p), stream_(stream), ce_(g, self, stream), threads_(p.width / kLaneNumbers) {
-    for (int r = 0, at = first; r < 3; ++r) {
+  LargeSum(P2PGroup& g, int self, const Step& step, int rows, cudaStream_t stream)
+      : g_(g), self_(self), step_(step), stream_(stream), ce_(g, self, stream), threads_(step.width / kLaneNumbers) {
+    for (int r = 0, at = 0; r < 3; ++r) {
       from_[r] = at;
       count_[r] = rows / 3 + (r < rows % 3 ? 1 : 0);
       at += count_[r];
@@ -239,41 +244,42 @@ class LargeSum {
   // Four places for messages on every rank. A peer sends its sums when it has this rank's part, so that part may wait where they will land.
   uint4* slot(int rank, int i) const { return static_cast<uint4*>(i < 2 ? g_.stage_in[i][rank] : g_.stage_out[i - 2][rank]); }
   // Rows of the step that have been sent leave room there: a message takes half the space of as many rows.
-  uint4* rows_of(int rank) const { return p_.hidden + static_cast<size_t>(from_[rank]) * (p_.width >> 3); }
+  uint4* rows_of(int rank) const { return step_.room() + static_cast<size_t>(from_[rank]) * (step_.width >> 3); }
   TwoShares shares(int a, uint4* message_a, int b, uint4* message_b) const {
     return {{message_a, message_b}, {from_[a], from_[b]}, {count_[a], count_[b]}};
   }
   // `owner`'s rows.
   OnecatStatus send(int peer, int to, const uint4* message, int owner, Flag flag) const {
-    const size_t row_bytes = static_cast<size_t>(p_.width) + p_.width / kLaneNumbers;
+    const size_t row_bytes = static_cast<size_t>(step_.width) + step_.width / kLaneNumbers;
     return ce_.send(peer, slot(peer, to), message, count_[owner] * row_bytes, flag);
   }
   OnecatStatus pack_rows(const TwoShares& s) const {
-    sum8_pack_rows_kernel<<<s.rows[0] + s.rows[1], threads_, 0, stream_>>>(p_.hidden, s, p_.width);
+    sum8_pack_rows_kernel<Step><<<s.rows[0] + s.rows[1], threads_, 0, stream_>>>(step_, s);
     ONECAT_CUDA_CHECK(cudaGetLastError());
     return ONECAT_OK;
   }
   OnecatStatus own_rows(const uint4* part, const uint4* second, uint4* out) const {
-    sum8_own_rows_kernel<<<count_[self_], threads_, 0, stream_>>>(p_, part, second, out, from_[self_]);
+    sum8_own_rows_kernel<Step><<<count_[self_], threads_, 0, stream_>>>(step_, part, second, out, from_[self_]);
     ONECAT_CUDA_CHECK(cudaGetLastError());
     return ONECAT_OK;
   }
   OnecatStatus peer_rows(const TwoShares& s) const {
-    sum8_peer_rows_kernel<<<s.rows[0] + s.rows[1], threads_, 0, stream_>>>(p_, s);
+    sum8_peer_rows_kernel<Step><<<s.rows[0] + s.rows[1], threads_, 0, stream_>>>(step_, s);
     ONECAT_CUDA_CHECK(cudaGetLastError());
     return ONECAT_OK;
   }
 
   P2PGroup& g_;
   int self_;
-  NormParams p_;
+  Step step_;
   cudaStream_t stream_;
   CeTriple ce_;
   int threads_;
   int from_[3], count_[3];
 };
 
-OnecatStatus LargeSum::all_alike() const {
+template <class Step>
+OnecatStatus LargeSum<Step>::all_alike() const {
   const int next = ce_.next(), prev = ce_.prev();
   const TwoShares parts = shares(next, slot(self_, 2), prev, slot(self_, 3));
   SUM8_CHECK(pack_rows(parts));
@@ -288,7 +294,8 @@ OnecatStatus LargeSum::all_alike() const {
   return peer_rows(parts);
 }
 
-OnecatStatus LargeSum::as_narrow(int helper, int third) const {
+template <class Step>
+OnecatStatus LargeSum<Step>::as_narrow(int helper, int third) const {
   const TwoShares parts = shares(helper, slot(self_, 2), third, slot(self_, 3));
   SUM8_CHECK(pack_rows(parts));
   SUM8_CHECK(send(helper, 1, parts.message[0], helper, Flag::kPart));
@@ -301,7 +308,8 @@ OnecatStatus LargeSum::as_narrow(int helper, int third) const {
   return peer_rows(parts);
 }
 
-OnecatStatus LargeSum::as_helper(int narrow, int third) const {
+template <class Step>
+OnecatStatus LargeSum<Step>::as_helper(int narrow, int third) const {
   const TwoShares sums_here = shares(third, slot(self_, 2), narrow, slot(self_, 0));
   TwoShares part = sums_here;
   part.rows[1] = 0;
@@ -310,7 +318,7 @@ OnecatStatus LargeSum::as_helper(int narrow, int third) const {
   // The narrow card's rows first: its link must not wait.
   SUM8_CHECK(ce_.wait(third, Flag::kMore));
   uint4* const joined = rows_of(third);
-  sum8_join_rows_kernel<<<count_[narrow], threads_, 0, stream_>>>(p_.hidden, slot(self_, 0), joined, from_[narrow], p_.width);
+  sum8_join_rows_kernel<Step><<<count_[narrow], threads_, 0, stream_>>>(step_, slot(self_, 0), joined, from_[narrow]);
   ONECAT_CUDA_CHECK(cudaGetLastError());
   SUM8_CHECK(send(narrow, 0, joined, narrow, Flag::kPart));
   SUM8_CHECK(ce_.wait(Flag::kPart));
@@ -324,7 +332,8 @@ OnecatStatus LargeSum::as_helper(int narrow, int third) const {
   return peer_rows(sums_here);
 }
 
-OnecatStatus LargeSum::as_third(int narrow, int helper) const {
+template <class Step>
+OnecatStatus LargeSum<Step>::as_third(int narrow, int helper) const {
   const TwoShares parts = shares(helper, slot(self_, 2), narrow, slot(self_, 3));
   SUM8_CHECK(pack_rows(parts));
   SUM8_CHECK(send(helper, 0, parts.message[1], narrow, Flag::kMore));
@@ -370,50 +379,83 @@ int32_t find_light_rank(const int32_t* devices, int32_t world_size) {
   return -1;
 }
 
+bool sum8_fits(const P2PGroup& g, int32_t width) {
+  return g.world_size == 3 && g.all_p2p && width > 0 && width % kTileNumbers == 0 && width <= 1024 * kLaneNumbers;
+}
+
 bool sum8_fits(const P2PGroup& g, const OnecatCommRmsNormDesc& d) {
   const uintptr_t bits = reinterpret_cast<uintptr_t>(d.hidden_inout) | reinterpret_cast<uintptr_t>(d.residual_inout) |
                          reinterpret_cast<uintptr_t>(d.norm_weight);
-  return g.world_size == 3 && g.all_p2p && d.hidden_size % kTileNumbers == 0 && d.hidden_size <= 1024 * kLaneNumbers && (bits & 15u) == 0u &&
-         d.k16_output == nullptr && !d.recv_only;
+  return sum8_fits(g, d.hidden_size) && (bits & 15u) == 0u && d.k16_output == nullptr && !d.recv_only;
 }
 
-OnecatStatus p2p_all_reduce_rms_norm_q8(OnecatComm comm, const OnecatCommRmsNormDesc& d, OnecatStream stream) {
+namespace {
+
+// Rows of `step.width` numbers. The small exchange cuts each into `pieces`, one per block, so that fewer warps share an SM. A norm needs its
+// row in one piece.
+template <class Step>
+OnecatStatus sum_rows(OnecatComm comm, const Step& step, int rows_in_all, int pieces, OnecatStream stream) {
   auto& g = *comm->p2p_group;
-  const int self = comm->rank;
+  const int self = comm->rank, width = step.width;
   detail::ScopedDevice sd(comm->device_id);
   ONECAT_CUDA_CHECK(sd.err);
   cudaStream_t cu_stream = detail::unwrap_stream(stream);
-  const NormParams norm{static_cast<uint4*>(d.hidden_inout), static_cast<uint4*>(d.residual_inout), static_cast<const uint4*>(d.norm_weight),
-                        d.hidden_size, d.eps, d.gemma_style ? 1.0f : 0.0f};
   // A recorded graph cannot count epochs on the host, so there everything goes through the small exchange.
   const bool engines = CeTriple::fits(g, self, cu_stream);
-  const int ce_rows = 3 * static_cast<int>(kStageSlotBytes / (static_cast<size_t>(d.hidden_size) + d.hidden_size / kLaneNumbers));
-  const int push_rows = std::min(kPushRows, static_cast<int>(kRing3StagePacks) / (d.hidden_size / kTileNumbers * kPlaces * kTilePacks));
-  for (int first = 0, rows = 0; first < d.num_tokens; first += rows) {
-    rows = d.num_tokens - first;
+  const int ce_rows = 3 * static_cast<int>(kStageSlotBytes / (static_cast<size_t>(width) + width / kLaneNumbers));
+  const int push_rows = std::min(kPushRows, static_cast<int>(kRing3StagePacks) / (width / kTileNumbers * kPlaces * kTilePacks));
+  for (int first = 0, rows = 0; first < rows_in_all; first += rows) {
+    rows = rows_in_all - first;
     if (engines && rows > kPushRows) {
       rows = std::min(rows, ce_rows);
-      SUM8_CHECK(LargeSum(g, self, norm, first, rows, cu_stream).run());
+      SUM8_CHECK(LargeSum<Step>(g, self, step.from(first), rows, cu_stream).run());
       continue;
     }
     rows = std::min(rows, push_rows);
-    PushParams p{norm, {g.ll_ar_buf[0][0], g.ll_ar_buf[0][1], g.ll_ar_buf[0][2]}, g.ll_ar_counter[self], self, g.light_rank};
-    const size_t at = static_cast<size_t>(first) * (d.hidden_size >> 3);
-    p.norm.hidden = norm.hidden + at;
-    if (norm.residual != nullptr) p.norm.residual = norm.residual + at;
-    sum8_push_rms_norm_kernel<<<rows, d.hidden_size / kLaneNumbers, 0, cu_stream>>>(p);
+    const PushParams p{{g.ll_ar_buf[0][0], g.ll_ar_buf[0][1], g.ll_ar_buf[0][2]}, g.ll_ar_counter[self], self, g.light_rank};
+    Step part = step.from(first);
+    part.width = width / pieces;
+    sum8_push_kernel<Step><<<rows * pieces, part.width / kLaneNumbers, 0, cu_stream>>>(part, p);
     ONECAT_CUDA_CHECK(cudaGetLastError());
   }
   return ONECAT_OK;
 }
 
-void preload_comm_sum8_module() {
+}  // namespace
+
+OnecatStatus p2p_all_reduce_rms_norm_q8(OnecatComm comm, const OnecatCommRmsNormDesc& d, OnecatStream stream) {
+  const NormStep step{static_cast<uint4*>(d.hidden_inout), static_cast<uint4*>(d.residual_inout), static_cast<const uint4*>(d.norm_weight),
+                      d.hidden_size, d.eps, d.gemma_style ? 1.0f : 0.0f};
+  return sum_rows(comm, step, d.num_tokens, 1, stream);
+}
+
+int sum8_pieces(int32_t width) { return width / kTileNumbers % 2 == 0 ? 2 : 1; }
+
+OnecatStatus p2p_all_reduce_q8(OnecatComm comm, const OnecatCommSumDesc& d, int pieces, OnecatStream stream) {
+  const auto* more = static_cast<const uint4*>(d.more);
+  auto* out = static_cast<uint4*>(d.out);
+  if (d.part_fp32) return sum_rows(comm, PlainStep<true>{d.part, more, out, d.hidden_size}, d.num_tokens, pieces, stream);
+  return sum_rows(comm, PlainStep<false>{d.part, more, out, d.hidden_size}, d.num_tokens, pieces, stream);
+}
+
+namespace {
+
+template <class Step>
+void preload_kernels() {
   cudaFuncAttributes attr{};
-  (void)cudaFuncGetAttributes(&attr, sum8_push_rms_norm_kernel);
-  (void)cudaFuncGetAttributes(&attr, sum8_pack_rows_kernel);
-  (void)cudaFuncGetAttributes(&attr, sum8_join_rows_kernel);
-  (void)cudaFuncGetAttributes(&attr, sum8_own_rows_kernel);
-  (void)cudaFuncGetAttributes(&attr, sum8_peer_rows_kernel);
+  (void)cudaFuncGetAttributes(&attr, sum8_push_kernel<Step>);
+  (void)cudaFuncGetAttributes(&attr, sum8_pack_rows_kernel<Step>);
+  (void)cudaFuncGetAttributes(&attr, sum8_join_rows_kernel<Step>);
+  (void)cudaFuncGetAttributes(&attr, sum8_own_rows_kernel<Step>);
+  (void)cudaFuncGetAttributes(&attr, sum8_peer_rows_kernel<Step>);
+}
+
+}  // namespace
+
+void preload_comm_sum8_module() {
+  preload_kernels<NormStep>();
+  preload_kernels<PlainStep<false>>();
+  preload_kernels<PlainStep<true>>();
 }
 
 }  // namespace onecat::comm

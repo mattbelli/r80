@@ -7,7 +7,7 @@ use std::ptr;
 use anyhow::{Result, bail};
 use r80_ops::linear as ops_linear;
 use r80_ops::{
-    DeviceMutPtr, DevicePtr, OnecatDtype, OnecatGemmBf16Desc, OnecatGemmFp8Desc,
+    DeviceMutPtr, DevicePtr, Fp8Tiles, OnecatDtype, OnecatGemmBf16Desc, OnecatGemmFp8Desc,
     OnecatGemmFp16Desc, OnecatGemmGgufDesc, OnecatGemmNvfp4Desc, OnecatGemmWna16Desc,
     OnecatGgmlType, OnecatQuantLayout, OnecatStream, Session, Sm8Act, Sm8Matrix, Sm8Multi,
 };
@@ -259,6 +259,22 @@ impl LinearWeight {
     pub fn as_sm8(&self) -> Option<&Sm8Matrix> {
         match self {
             Self::Sm8(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    /// This weight as tiles (`ONECAT_LAYOUT_FP8_BLOCK32_TILES`), for launches of several products.
+    #[inline]
+    pub fn as_fp8_tiles(&self) -> Option<Fp8Tiles> {
+        match *self {
+            Self::Fp8 {
+                codes,
+                scales,
+                layout: OnecatQuantLayout::ONECAT_LAYOUT_FP8_BLOCK32_TILES,
+                n,
+                k,
+                ..
+            } => Fp8Tiles::with_block_scales(codes, scales, [n, k]),
             _ => None,
         }
     }

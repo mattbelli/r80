@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// 1Cat-vLLM 2.0.0 — DeepSeek-V4.1 constants, layer schedule, weight descriptors, and FP8 QPN8 helpers.
+// 1Cat-vLLM 2.0.0 — DeepSeek-V4.1 constants, layer schedule, weight descriptors, and FP8 prepack helpers.
 
 use std::sync::Arc;
 
@@ -7,14 +7,14 @@ use anyhow::Result;
 use r80_ops::mem as ops_mem;
 use r80_ops::moe as ops_moe;
 use r80_ops::{
-    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatQuantLayout, OnecatStream, PinnedBuf,
-    Session,
+    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, Fp8Tiles, Fp8TilesLaunch, OnecatQuantLayout,
+    OnecatStream, PinnedBuf, Session,
 };
 use r80_weights::WeightArena;
 
 use crate::LinearWeight;
 use crate::blocks::meeting::Seat;
-use crate::blocks::{BucketedGraphRunner, DraftHandoff, GpuDraws, StageSender};
+use crate::blocks::{BucketedGraphRunner, DraftHandoff, GpuDraws, StageSender, is_unsupported};
 
 use super::engram::EngramGpuWeights;
 
@@ -156,7 +156,7 @@ pub(super) const DSPARK_AUX_MAX_TOKS: usize = 512;
 pub(super) const DSPARK_MAX_DRAFT_BATCH: usize = 16;
 pub(super) const DSPARK_CTX_GRAPH_KEY_BASE: u64 = 1_000;
 pub(super) const DSPARK_CTX_TOKEN_BUCKETS: [usize; 10] = [5, 6, 8, 12, 16, 24, 32, 48, 64, 96];
-pub(super) const V41_QPN8_DIRECT_MAX_M: i32 = 256;
+pub(super) const V41_FP8_DIRECT_MAX_M: i32 = 256;
 
 // Coalesced DSpark5 draft metadata layout (all offsets multiples of 16 i32 = 64B aligned;
 // total = 208 i32 = 832 B -> uploaded in ONE single async H2D instead of 5 small copies!).
@@ -228,13 +228,14 @@ pub(super) fn dsv41_engram_channel(layer: usize) -> Option<usize> {
 }
 
 // ============================================================================
-// FP8 QPN8 Prepack & Fast Dispatch Helpers
+// FP8 Prepack & Fast Dispatch Helpers
 // ============================================================================
 
-/// In-place converts an FP8_BLOCK32 linear weight (`block_n=32, block_k=32, N%32==0, K%16==0`)
-/// into Volta QPN8 TensorCore fragment order (`ONECAT_LAYOUT_FP8_QPN8`) using `ws` as scratch
-/// (zero extra persistent VRAM; ~3x faster HMMA884 on M<=48 with exact M=1==M=6 parity).
-pub(super) fn prepack_fp8_qpn8_in_place(
+/// In-place converts an FP8_BLOCK32 linear weight (`block_n=32, block_k=32, N%32==0, K%16==0`) into
+/// the order that this card's tensor cores take, using `ws` as scratch (zero extra persistent VRAM):
+/// tiles of 32 x 64 on SM80 (`ONECAT_LAYOUT_FP8_BLOCK32_TILES`, `K%64==0`), QPN8 on Volta
+/// (`ONECAT_LAYOUT_FP8_QPN8`; ~3x faster HMMA884 on M<=48 with exact M=1==M=6 parity).
+pub(super) fn prepack_fp8_in_place(
     w: &mut LinearWeight,
     ws: &DeviceBuffer,
     stream: OnecatStream,
@@ -263,27 +264,41 @@ pub(super) fn prepack_fp8_qpn8_in_place(
     if nbytes == 0 || nbytes > ws.len() {
         return Ok(false);
     }
-    ops_moe::moe_fp8_qpn8_prepack(*codes, DeviceMutPtr::from_buf(ws), 1, *n, *k, stream)?;
+    let scratch = DeviceMutPtr::from_buf(ws);
+    let tiles = (*k % 64) == 0
+        && match Fp8Tiles::order_rows(*codes, scratch, [*n, *k], stream) {
+            Ok(()) => true,
+            Err(e) if is_unsupported(&e) => false,
+            Err(e) => return Err(e),
+        };
+    if !tiles {
+        ops_moe::moe_fp8_qpn8_prepack(*codes, scratch, 1, *n, *k, stream)?;
+    }
     ops_mem::memcpy_d2d_async(
         DeviceMutPtr::from_raw_u64(codes.as_u64()),
         DevicePtr::from_buf(ws),
         nbytes,
         stream,
     )?;
-    *layout = OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8;
+    *layout = if tiles {
+        OnecatQuantLayout::ONECAT_LAYOUT_FP8_BLOCK32_TILES
+    } else {
+        OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8
+    };
     Ok(true)
 }
 
-/// Returns `true` when `w` is guaranteed to execute on custom Volta HMMA884 QPN8 kernels
+/// Returns `true` when `w` is guaranteed to execute on custom QPN8 or tile kernels
 /// without touching `cublasHandle_t` (`m <= 256`, `n % 32 == 0`, `k % 64 == 0`), making it
 /// safe to overlap concurrently on `shared_stream` with disjoint `d_shared_workspace`.
 #[inline]
-pub(super) fn is_qpn8_direct(w: &LinearWeight, m: i32) -> bool {
-    m <= V41_QPN8_DIRECT_MAX_M
+pub(super) fn is_fp8_direct(w: &LinearWeight, m: i32) -> bool {
+    m <= V41_FP8_DIRECT_MAX_M
         && matches!(
             w,
             LinearWeight::Fp8 {
-                layout: OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8,
+                layout: OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8
+                    | OnecatQuantLayout::ONECAT_LAYOUT_FP8_BLOCK32_TILES,
                 n,
                 k,
                 block_n,
@@ -291,6 +306,31 @@ pub(super) fn is_qpn8_direct(w: &LinearWeight, m: i32) -> bool {
                 ..
             } if (*n % 32) == 0 && (*k % 64) == 0 && (*block_n % 32) == 0 && (*block_k % 16) == 0
         )
+}
+
+/// `w` as tiles, if a step of `m` tokens multiplies them as they are.
+#[inline]
+pub(super) fn tiles_for(w: &LinearWeight, m: i32) -> Option<Fp8Tiles> {
+    w.as_fp8_tiles().filter(|_| m <= V41_FP8_DIRECT_MAX_M)
+}
+
+/// Multiplies the same input with two matrices in one launch. `false`, and nothing done, unless both
+/// are tiles and the step is short.
+pub(super) fn run_tiles_pair(
+    input: &DeviceBuffer,
+    products: [(&LinearWeight, &DeviceBuffer); 2],
+    m: i32,
+    stream: OnecatStream,
+) -> Result<bool> {
+    let mut launch = Fp8TilesLaunch::new(m);
+    for (w, output) in products {
+        let Some(tiles) = tiles_for(w, m) else {
+            return Ok(false);
+        };
+        launch = launch.plain(&tiles, input.into(), output.into())?;
+    }
+    launch.run(stream)?;
+    Ok(true)
 }
 
 /// Executes a `LinearWeight`, always forwarding the caller's scratch workspace so SOTA

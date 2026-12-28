@@ -4,7 +4,6 @@
 use std::ptr;
 
 use anyhow::Result;
-use r80_ops::comm as ops_comm;
 use r80_ops::linear as ops_linear;
 use r80_ops::mem as ops_mem;
 use r80_ops::mhc as ops_mhc;
@@ -16,14 +15,12 @@ use r80_ops::{
     OnecatMoeRouterSqrtSpDesc, OnecatStream, Session,
 };
 
-use crate::blocks::require_comm;
-
 use super::DeepseekV41Rank;
 use super::fitq::{ExpertWeights, run_fitq_experts};
 use super::profile::ProfileBucket;
 use super::types::{
     DSV41_HC_EPS, DSV41_HC_SINKHORN_ITERS, DSV41_RMS_EPS, DSV41_ROUTED_SCALING_FACTOR,
-    DSV41_SWIGLU_LIMIT, MhcWeights, MoeWeights, is_qpn8_direct, linear_forward_fast,
+    DSV41_SWIGLU_LIMIT, MhcWeights, MoeWeights, is_fp8_direct, linear_forward_fast,
 };
 
 impl DeepseekV41Rank {
@@ -150,8 +147,8 @@ impl DeepseekV41Rank {
         // `cublas_workspace` and larger dequant scratch, so they must run sequentially on `stream`
         // to avoid multi-stream cuBLAS races and 16 MiB `d_shared_workspace` overflow.
         let overlap_shared = num_tokens >= 1
-            && is_qpn8_direct(&moe.shared_gate_up, num_tokens)
-            && is_qpn8_direct(&moe.shared_down, num_tokens);
+            && is_fp8_direct(&moe.shared_gate_up, num_tokens)
+            && is_fp8_direct(&moe.shared_down, num_tokens);
         let sh_stream = if overlap_shared {
             ops_mem::event_record(&self.ev_shared_start, stream)?;
             ops_mem::stream_wait_event(self.shared_stream.raw(), &self.ev_shared_start)?;
@@ -347,13 +344,15 @@ impl DeepseekV41Rank {
                 if overlap_shared {
                     ops_mem::stream_wait_event(stream, &self.ev_shared_done)?;
                 }
-                ops_mhc::tensor_add_fp32_fp16(
-                    DevicePtr::from_buf(&self.d_moe_out_fp32),
-                    DevicePtr::from_buf(&self.d_shared_out_fp16),
-                    self.block_out_fp32_rows(),
-                    hidden_elems as i64,
-                    stream,
-                )?;
+                if !self.sum_adds_shared(comm, moe) {
+                    ops_mhc::tensor_add_fp32_fp16(
+                        DevicePtr::from_buf(&self.d_moe_out_fp32),
+                        DevicePtr::from_buf(&self.d_shared_out_fp16),
+                        self.block_out_fp32_rows(),
+                        hidden_elems as i64,
+                        stream,
+                    )?;
+                }
             }
             ExpertWeights::Mxfp4(mx) if mx.qpn_prepacked => {
                 let mxfp4_desc = OnecatMoeMxfp4ForwardDesc {
@@ -433,49 +432,6 @@ impl DeepseekV41Rank {
         if skip_output_ar {
             return Ok(true);
         }
-        self.sum_experts(comm, num_tokens, stream)
-    }
-
-    /// Adds up the cards' shares of the expert output. Returns true when the sum is FP32 in
-    /// `d_block_out_fp32`, false when it is FP16 in `d_block_out_fp16` (TP=3 ring).
-    pub(super) fn sum_experts(
-        &self,
-        comm: Option<&Comm>,
-        num_tokens: i32,
-        stream: OnecatStream,
-    ) -> Result<bool> {
-        if self.tp_size <= 1 {
-            return Ok(true);
-        }
-        let hidden_elems = (num_tokens as usize) * (self.hidden_size as usize);
-        let t_ar = self.layer_profiler.as_ref().and_then(|p| p.mark(stream));
-        let tp_comm = require_comm(comm, "DeepSeek-V4.1 MoE all_reduce")?;
-        let share = self.block_out_fp32_rows();
-        let to_fp16 = self.tp_size == 3 && tp_comm.has_nvlink_p2p();
-        if to_fp16 {
-            ops_comm::all_reduce_ex(
-                tp_comm,
-                share.into(),
-                self.block_out_fp16_rows(),
-                hidden_elems,
-                OnecatDtype::ONECAT_DTYPE_FP16,
-                ops_comm::ONECAT_COMM_AR_FLAG_FAST_RING
-                    | ops_comm::ONECAT_COMM_AR_FLAG_FP32_TO_FP16,
-                stream,
-            )?;
-        } else {
-            ops_comm::all_reduce(
-                tp_comm,
-                share.into(),
-                share,
-                hidden_elems,
-                OnecatDtype::ONECAT_DTYPE_FP32,
-                stream,
-            )?;
-        }
-        if let Some(p) = &self.layer_profiler {
-            p.record_span(ProfileBucket::MoeAr, t_ar, stream);
-        }
-        Ok(!to_fp16)
+        self.sum_experts(comm, moe, num_tokens, stream)
     }
 }

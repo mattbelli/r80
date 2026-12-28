@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use tracing::info;
 
 use crate::PackSummary;
-use crate::fitq_folder::{FitqFolder, MANIFEST};
+use crate::fitq_folder::{FitqFolder, MANIFEST, RELEASED};
 use crate::pack_dflash2_int8::write_word_table;
 use crate::pack_dsv41::{compute_stage_layer_range, resolve_pp_partition};
 use crate::pack_dsv41_fitq::patch_dsv41_padded_config;
@@ -25,8 +25,8 @@ use crate::pack_dsv41_layers::{
     write_sharded_entries_parallel,
 };
 use crate::pack_fitq::fitq_block_shard;
+use crate::pack_fitq2_experts::Fitq2Experts;
 use crate::pack_fp8_tiles::SIX_BIT_LOSS;
-use crate::pack_glm_loop_experts::GlmExperts;
 use crate::pack_glm_loop_layers::{GlmLayer, LayerSplit, emit_replicated};
 use crate::pack_glm_loop_vision::{has_vision, write_vision_towers};
 use crate::pack_mistral5_layers::{push_sm8_sharded_ranks, raw_slice_to_f32_vec};
@@ -35,9 +35,6 @@ use crate::pack_qwen4_aux::{
 };
 use crate::st_reader::{RawSafetensorsStore, RawStDtype};
 use crate::stream_writer::{StreamingOnecwWriter, copy_support_files_with_compat};
-
-/// The folder with the tensors that stay as released.
-pub(crate) const RELEASED: &str = "released";
 
 /// An expert can be cut every so many columns.
 const PART_STEP: usize = 128;
@@ -339,10 +336,12 @@ pub fn pack_glm_loop_stage(
         shape,
         dense_loss,
     };
-    let experts = |layer: usize| GlmExperts {
+    let experts = |layer: usize| Fitq2Experts {
         folder,
         layer,
-        shape,
+        hidden: shape.hidden,
+        inter: shape.moe_inter,
+        experts: shape.experts,
     };
     info!(
         model = %model_dir.display(),

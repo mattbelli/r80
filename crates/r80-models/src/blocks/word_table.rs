@@ -8,9 +8,11 @@ use std::sync::{Arc, Mutex, Weak};
 
 use anyhow::{Context, Result, ensure};
 use r80_ops::{DevicePtr, PinnedBuf};
-use r80_weights::OnecwFile;
+use r80_plan::ModelConfig;
+use r80_weights::{OnecwFile, WORD_TABLE_FILE, WeightArena};
 
 const TENSOR: &str = "embed_tokens.weight";
+const LOAD_THREADS: usize = 8;
 
 /// `[words, hidden]` FP16, readable by every card of the process.
 pub struct HostWordTable {
@@ -53,6 +55,47 @@ impl HostWordTable {
     }
 }
 
+/// Where a model looks up its words: in CPU RAM if the pack has the table as a file of its own, else on the card.
+pub struct WordTable {
+    /// Null in a stage without a table.
+    pub rows: DevicePtr,
+    /// So many rows can be read. The model's own number of words may be larger, padded for its output head.
+    pub words: i32,
+    _host: Option<Arc<HostWordTable>>,
+}
+
+impl WordTable {
+    pub fn of_pack(arena: &WeightArena, model: &ModelConfig) -> Result<Self> {
+        let words = word_count(model.vocab_size, model.unpadded_vocab_size);
+        let path = arena.pack_dir().join(WORD_TABLE_FILE);
+        let host = if path.is_file() {
+            let table = HostWordTable::open(&path, words, model.hidden_size, LOAD_THREADS)?;
+            Some(table)
+        } else {
+            None
+        };
+        let rows = match &host {
+            Some(table) => table.device_ptr(),
+            None => arena
+                .get_opt(TENSOR)
+                .map_or(DevicePtr::null(), |(_, rows)| DevicePtr::from_raw(rows)),
+        };
+        Ok(Self {
+            rows,
+            words: i32::try_from(words)?,
+            _host: host,
+        })
+    }
+}
+
+/// Words without the padding, for which 0 means that there is none.
+fn word_count(padded: usize, unpadded: usize) -> usize {
+    match unpadded {
+        0 => padded,
+        words => words.min(padded),
+    }
+}
+
 /// Size of the table, if it has a row of `hidden` values for each of `words` words.
 fn table_bytes(file: &OnecwFile, words: usize, hidden: usize) -> Result<usize> {
     let meta = file.tensor(TENSOR).context("is missing")?;
@@ -74,6 +117,12 @@ fn table_bytes(file: &OnecwFile, words: usize, hidden: usize) -> Result<usize> {
 mod tests {
     use super::*;
     use r80_weights::OnecwWriter;
+
+    #[test]
+    fn padding_has_no_rows() {
+        assert_eq!(word_count(129_408, 129_280), 129_280);
+        assert_eq!(word_count(129_280, 0), 129_280);
+    }
 
     #[test]
     fn a_table_must_cover_the_words() -> Result<()> {

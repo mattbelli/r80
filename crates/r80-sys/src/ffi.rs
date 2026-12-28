@@ -5,7 +5,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ONECAT_ABI_VERSION: u32 = 20309;
+pub const ONECAT_ABI_VERSION: u32 = 20310;
 pub const ONECAT_COMM_AR_FLAG_FAST_RING: u32 = 1u32 << 0;
 pub const ONECAT_COMM_AR_FLAG_FP32_TO_FP16: u32 = 1u32 << 1;
 pub const ONECAT_NCCL_ID_BYTES: usize = 128;
@@ -97,6 +97,7 @@ pub enum OnecatQuantLayout {
     ONECAT_LAYOUT_SM8_G128 = 11,
     ONECAT_LAYOUT_FP8_TILES = 12,
     ONECAT_LAYOUT_FP6_TILES = 13,
+    ONECAT_LAYOUT_FP8_BLOCK32_TILES = 14,
 }
 
 #[repr(C)]
@@ -345,6 +346,30 @@ impl Default for OnecatCommRmsNormDesc {
             eps: 0.0,
             gemma_style: false,
             recv_only: false,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatCommSumDesc {
+    pub part: *const c_void,
+    pub more: *const c_void,
+    pub out: *mut c_void,
+    pub num_tokens: i32,
+    pub hidden_size: i32,
+    pub part_fp32: bool,
+}
+
+impl Default for OnecatCommSumDesc {
+    fn default() -> Self {
+        Self {
+            part: std::ptr::null(),
+            more: std::ptr::null(),
+            out: std::ptr::null_mut(),
+            num_tokens: 0,
+            hidden_size: 0,
+            part_fp32: false,
         }
     }
 }
@@ -3844,6 +3869,7 @@ pub enum OnecatFp8TilesCode {
     #[default]
     ONECAT_FP8_TILES_E4M3 = 0,
     ONECAT_FP8_TILES_E2M3 = 1,
+    ONECAT_FP8_TILES_E4M3_BLOCK32 = 2,
 }
 
 #[repr(C)]
@@ -3860,6 +3886,7 @@ pub struct OnecatFp8TilesPart {
     pub out_dtype: OnecatDtype,
     pub add_to_output: i32,
     pub code: OnecatFp8TilesCode,
+    pub scales: *const c_void,
 }
 
 impl Default for OnecatFp8TilesPart {
@@ -3876,6 +3903,7 @@ impl Default for OnecatFp8TilesPart {
             out_dtype: OnecatDtype::ONECAT_DTYPE_FP16,
             add_to_output: 0,
             code: OnecatFp8TilesCode::default(),
+            scales: std::ptr::null(),
         }
     }
 }
@@ -7476,6 +7504,12 @@ unsafe extern "C" {
         desc: *const OnecatCommRmsNormDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_comm_has_q8_sums(comm: OnecatComm, hidden_size: i32) -> bool;
+    pub fn onecat_comm_all_reduce_q8(
+        comm: OnecatComm,
+        desc: *const OnecatCommSumDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_comm_all_gather_positions(
         comm: OnecatComm,
         rows: *mut i32,
@@ -8813,6 +8847,13 @@ unsafe extern "C" {
         n: i32,
         k: i32,
         code: OnecatFp8TilesCode,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_gemm_fp8_tiles_from_rows(
+        codes: *const c_void,
+        tiles: *mut c_void,
+        n: i32,
+        k: i32,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_gemm_fp8_tiles_int8_bytes(

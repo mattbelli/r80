@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// 1Cat-vLLM 2.3.1 — The routed experts of a GLM-5.4 layer from a FITQ 2.0 folder, split over the ranks of a stage.
+// 1Cat-vLLM 2.3.1 — The routed experts of a layer from a FITQ 2.0 folder, split over the ranks of a stage.
 
 //! In the folder gate and up are one matrix, gate's rows first, and every matrix has a code and a unit of its own.
 
@@ -12,7 +12,6 @@ use crate::gguf_dequant::f32_to_f16;
 use crate::pack_fitq::{
     ExpertMatrix, ExpertRole, FitqCodeMeta, FitqExpertLayout, emit_fitq_experts, rank_tiles,
 };
-use crate::pack_glm_loop::GlmShape;
 use crate::stream_writer::StreamingOnecwWriter;
 
 /// The unit of all matrices in a launch. What a matrix's own unit differs from it goes into its output scales.
@@ -20,13 +19,15 @@ const UNIT: f32 = 0.125;
 /// The scale FITQ stores for a row of zeros.
 const ZERO_ROW_SCALE: f32 = 1.0 / 16_384.0;
 
-pub(crate) struct GlmExperts<'a> {
+pub(crate) struct Fitq2Experts<'a> {
     pub(crate) folder: &'a FitqFolder,
     pub(crate) layer: usize,
-    pub(crate) shape: &'a GlmShape,
+    pub(crate) hidden: usize,
+    pub(crate) inter: usize,
+    pub(crate) experts: usize,
 }
 
-impl GlmExperts<'_> {
+impl Fitq2Experts<'_> {
     fn name(&self, expert: usize, role: ExpertRole) -> String {
         let matrix = match role {
             ExpertRole::Down => "down",
@@ -37,10 +38,9 @@ impl GlmExperts<'_> {
 
     /// The record of the matrix that holds an expert's `role`.
     fn matrix(&self, expert: usize, role: ExpertRole) -> Result<Packed<'_>> {
-        let s = self.shape;
         let shape = match role {
-            ExpertRole::Down => [s.hidden, s.moe_inter],
-            ExpertRole::Gate | ExpertRole::Up => [2 * s.moe_inter, s.hidden],
+            ExpertRole::Down => [self.hidden, self.inter],
+            ExpertRole::Gate | ExpertRole::Up => [2 * self.inter, self.hidden],
         };
         let name = self.name(expert, role);
         Packed::of(self.folder.record(&name)?, shape).with_context(|| name)
@@ -48,7 +48,7 @@ impl GlmExperts<'_> {
 
     /// Codes of gate, up and down of every expert.
     fn codes(&self) -> Result<Vec<[FitqCodeMeta; 3]>> {
-        (0..self.shape.experts)
+        (0..self.experts)
             .map(|e| {
                 let gate_up = self.matrix(e, ExpertRole::Gate)?.code;
                 Ok([gate_up, gate_up, self.matrix(e, ExpertRole::Down)?.code])
@@ -60,7 +60,7 @@ impl GlmExperts<'_> {
     pub(crate) fn bytes_per_width(&self) -> Result<usize> {
         let codes = self.codes()?;
         let tile_bytes: usize = codes.iter().flatten().map(|c| c.tile_bytes).sum();
-        Ok(self.shape.hidden * tile_bytes / 256)
+        Ok(self.hidden * tile_bytes / 256)
     }
 
     /// Writes the experts, divided over the ranks as `cuts` says for all or for each. Returns how many of their matrices
@@ -72,7 +72,6 @@ impl GlmExperts<'_> {
         allow_zeroed: bool,
         checksum: bool,
     ) -> Result<usize> {
-        let s = self.shape;
         let codes = self.codes()?;
         let [gate_up, down] = [
             self.matrix(0, ExpertRole::Gate)?,
@@ -80,8 +79,8 @@ impl GlmExperts<'_> {
         ];
         let layout = FitqExpertLayout {
             dst_experts_prefix: &format!("layers.{}.ffn.experts", self.layer),
-            num_experts: s.experts,
-            hidden: s.hidden,
+            num_experts: self.experts,
+            hidden: self.hidden,
             shards: cuts,
             codes: &codes,
             units: [UNIT; 3],
@@ -104,9 +103,9 @@ impl GlmExperts<'_> {
             );
             let bytes = self.folder.read(&name)?;
             let (skip, rows) = match role {
-                ExpertRole::Gate => (0, s.moe_inter),
-                ExpertRole::Up => (s.moe_inter, s.moe_inter),
-                ExpertRole::Down => (0, s.hidden),
+                ExpertRole::Gate => (0, self.inter),
+                ExpertRole::Up => (self.inter, self.inter),
+                ExpertRole::Down => (0, self.hidden),
             };
             let (svh, zero) = output_scales(&bytes, matrix.shape[0], matrix.unit / UNIT)
                 .with_context(|| name.clone())?;

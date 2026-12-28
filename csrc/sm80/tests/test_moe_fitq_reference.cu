@@ -127,6 +127,8 @@ int main() {
     bool two_widths = false;
   };
   for (const Case c : {Case{5120, 6, 768, 2, 2, 1024, true, 10.0f}, Case{6144, 8, 768, 1, 2, 1024, true, 0.0f},
+                       Case{5120, 6, 768, kMixed, kMixed, 128, true, 10.0f},
+                       Case{5120, 6, 768, kMixed, kMixed, 128, true, 10.0f, true},
                        Case{6144, 8, 640, 2, 2, 1024, true, 0.0f}, Case{6144, 8, 640, 1, 2, 512, false, 0.0f},
                        Case{6144, 8, 512, kMixed, kMixed, 128, true, 0.0f},
                        Case{6144, 8, 640, kMixed, kMixed, 128, true, 0.0f, true},
