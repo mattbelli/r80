@@ -51,8 +51,8 @@ ctest --test-dir build/sm80 -R test_abi_layout --output-on-failure
 ### Build, Lint & Test Rust Workspace
 
 ```bash
-export ONECAT_BACKEND=sm80
-export ONECAT_SM80_LIB_DIR="$PWD/build/sm80"
+export R80_BACKEND=sm80
+export R80_SM80_LIB_DIR="$PWD/build/sm80"
 cargo fmt --manifest-path crates/Cargo.toml --all -- --check
 cargo clippy --manifest-path crates/Cargo.toml --workspace --locked --all-targets -- -D warnings
 cargo test --manifest-path crates/Cargo.toml --workspace --locked
@@ -66,7 +66,7 @@ bash tools/v2/check_v2_hygiene.sh --all --strict-fmt . build/sm80
 bash tools/v2/check_v2_hygiene.sh --check-elf crates/target/release
 shellcheck -s bash --severity=error tools/v2/*.sh
 LD_LIBRARY_PATH="$PWD/build/sm80:${LD_LIBRARY_PATH:-}" \
-  crates/target/release/r80 audit-ptx build/sm80/lib1cat_sm80.so --strict
+  crates/target/release/r80 audit-ptx build/sm80/libr80_sm80.so --strict
 ```
 
-*(For Volta `sm_70`, build `csrc/sm70` into `build/sm70` with `-DCMAKE_CUDA_ARCHITECTURES=70`, `ONECAT_BACKEND=sm70`, and `ONECAT_SM70_LIB_DIR`.)*
+*(For Volta `sm_70`, build `csrc/sm70` into `build/sm70` with `-DCMAKE_CUDA_ARCHITECTURES=70`, `R80_BACKEND=sm70`, and `R80_SM70_LIB_DIR`.)*

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1CatRT 2.0.0 — SM70 stubs for Ampere SM80-only native TensorCore ops
-// (preserves 1:1 C ABI symbol parity between lib1cat_sm70.so and lib1cat_sm80.so).
+// (preserves 1:1 C ABI symbol parity between libr80_sm70.so and libr80_sm80.so).
 #include "onecat/ops_attention_mla.h"
 #include "onecat/ops_fp8_tiles.h"
 #include "onecat/ops_gemm.h"

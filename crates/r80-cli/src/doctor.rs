@@ -300,13 +300,13 @@ mod tests {
 
     #[test]
     fn backend_path_uses_only_unambiguous_live_mappings() {
-        let name = "lib1cat_sm70.so";
-        let maps = "100-200 r--p 0 00:00 6 /app dir/lib1cat_sm70.so\n200-300 r-xp 0 00:00 6 /app dir/lib1cat_sm70.so\n300-400 r--p 0 00:00 1 /tmp/lib1cat_sm70.so.old";
+        let name = "libr80_sm70.so";
+        let maps = "100-200 r--p 0 00:00 6 /app dir/libr80_sm70.so\n200-300 r-xp 0 00:00 6 /app dir/libr80_sm70.so\n300-400 r--p 0 00:00 1 /tmp/libr80_sm70.so.old";
         assert_eq!(
             mapped_backend_library(maps, name),
-            Some(PathBuf::from("/app dir/lib1cat_sm70.so"))
+            Some(PathBuf::from("/app dir/libr80_sm70.so"))
         );
-        assert!(mapped_backend_library(maps, "lib1cat_sm80.so").is_none());
+        assert!(mapped_backend_library(maps, "libr80_sm80.so").is_none());
         assert!(
             mapped_backend_library(
                 &format!("{maps}\n500-600 r-xp 0 00:00 7 /other/{name}"),
@@ -323,7 +323,7 @@ mod tests {
             max_sm: 70,
             caps_mask: BackendCapabilities::baseline_for_arch(ArchBackend::Sm70).bits(),
             arch_name: "sm70".to_string(),
-            backend_lib: "lib1cat_sm70.so".to_string(),
+            backend_lib: "libr80_sm70.so".to_string(),
         }
     }
 
@@ -366,7 +366,7 @@ mod tests {
     #[test]
     fn doctor_report_includes_backend_plugin_and_v3_targets() {
         let backend = sample_sm70_backend();
-        let lib_path = Path::new("/usr/local/lib/lib1cat_sm70.so");
+        let lib_path = Path::new("/usr/local/lib/libr80_sm70.so");
         let gpus = vec![
             sample_gpu(0, "Tesla V100-SXM2-32GB", 7, 0),
             sample_gpu(1, "NVIDIA A100-SXM4-80GB", 8, 0),
@@ -386,45 +386,30 @@ mod tests {
         assert_eq!(report.json_payload["backend"]["arch_name"], "sm70");
         assert_eq!(
             report.json_payload["backend"]["backend_name"],
-            "lib1cat_sm70.so"
+            "libr80_sm70.so"
         );
         assert_eq!(report.json_payload["backend"]["min_sm"], 70);
         assert_eq!(report.json_payload["backend"]["max_sm"], 70);
         assert_eq!(
             report.json_payload["backend"]["resolved_library_path"],
-            "/usr/local/lib/lib1cat_sm70.so"
+            "/usr/local/lib/libr80_sm70.so"
         );
         assert_eq!(report.json_payload["healthy"], false);
         assert_eq!(
             report.json_payload["gpus"][1]["target_backend_lib"],
-            "lib1cat_sm80.so"
+            "libr80_sm80.so"
         );
         assert_eq!(
             report.json_payload["gpus"][2]["target_backend_lib"],
-            "lib1cat_sm89.so"
+            "libr80_sm89.so"
         );
         assert_eq!(
             report.json_payload["gpus"][3]["target_backend_lib"],
-            "lib1cat_sm90.so"
+            "libr80_sm90.so"
         );
-        assert!(
-            report
-                .warnings
-                .iter()
-                .any(|w| w.contains("lib1cat_sm80.so"))
-        );
-        assert!(
-            report
-                .warnings
-                .iter()
-                .any(|w| w.contains("lib1cat_sm89.so"))
-        );
-        assert!(
-            report
-                .warnings
-                .iter()
-                .any(|w| w.contains("lib1cat_sm90.so"))
-        );
+        assert!(report.warnings.iter().any(|w| w.contains("libr80_sm80.so")));
+        assert!(report.warnings.iter().any(|w| w.contains("libr80_sm89.so")));
+        assert!(report.warnings.iter().any(|w| w.contains("libr80_sm90.so")));
     }
 
     #[test]
@@ -435,9 +420,9 @@ mod tests {
             max_sm: 86,
             caps_mask: BackendCapabilities::baseline_for_arch(ArchBackend::Sm80).bits(),
             arch_name: "sm80".to_string(),
-            backend_lib: "lib1cat_sm80.so".to_string(),
+            backend_lib: "libr80_sm80.so".to_string(),
         };
-        let lib_path = Path::new("/build/sm80/lib1cat_sm80.so");
+        let lib_path = Path::new("/build/sm80/libr80_sm80.so");
         let gpus = vec![
             sample_gpu(0, "NVIDIA A100 80GB PCIe", 8, 0),
             sample_gpu(1, "NVIDIA A100 80GB PCIe", 8, 0),

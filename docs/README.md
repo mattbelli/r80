@@ -1,6 +1,6 @@
 # r80 Documentation
 
-**r80** is a pure-Rust 2024 + zero-PyTorch ahead-of-time (AOT) CUDA inference engine for **NVIDIA Ampere (`sm_80` / `sm_86`)** and **Volta (`sm_70`)**. It pairs a single native executable (`r80`) with AOT-compiled CUDA kernel libraries (`lib1cat_sm80.so` / `lib1cat_sm70.so`).
+**r80** is a pure-Rust 2024 + zero-PyTorch ahead-of-time (AOT) CUDA inference engine for **NVIDIA Ampere (`sm_80` / `sm_86`)** and **Volta (`sm_70`)**. It pairs a single native executable (`r80`) with AOT-compiled CUDA kernel libraries (`libr80_sm80.so` / `libr80_sm70.so`).
 
 ## Documentation Map
 

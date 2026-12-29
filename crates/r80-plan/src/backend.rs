@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-// 1Cat-vLLM 2.3.0 — Multi-Architecture Native Backend Plugin Boundary.
+// r80 — Multi-Architecture Native Backend Plugin Boundary.
 
 //! Architecture-aware native backend selection, dynamic library resolution, and
-//! capability discovery for `lib1cat_<arch>.so` plugins (`sm70`, `sm80`, `sm89`, `sm90`).
+//! capability discovery for `libr80_<arch>.so` plugins (`sm70`, `sm80`, `sm89`, `sm90`).
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -47,14 +47,14 @@ impl ArchBackend {
         }
     }
 
-    /// Shared library filename for this backend plugin (e.g., `"lib1cat_sm70.so"`).
+    /// Shared library filename for this backend plugin (e.g., `"libr80_sm80.so"`).
     #[inline]
     pub const fn backend_lib_name(self) -> &'static str {
         match self {
-            Self::Sm70 => "lib1cat_sm70.so",
-            Self::Sm80 => "lib1cat_sm80.so",
-            Self::Sm89 => "lib1cat_sm89.so",
-            Self::Sm90 => "lib1cat_sm90.so",
+            Self::Sm70 => "libr80_sm70.so",
+            Self::Sm80 => "libr80_sm80.so",
+            Self::Sm89 => "libr80_sm89.so",
+            Self::Sm90 => "libr80_sm90.so",
         }
     }
 
@@ -210,26 +210,58 @@ impl BackendCapabilities {
 /// Resolve the on-disk shared library path for `arch` using deterministic search priority:
 ///
 /// 1. Caller-provided `search_dirs` (in order)
-/// 2. `ONECAT_BACKEND_LIB_DIR` environment variable
-/// 3. `ONECAT_SM70_LIB_DIR` environment variable (when `arch == ArchBackend::Sm70`)
+/// 2. `R80_BACKEND_LIB_DIR` (or legacy `ONECAT_BACKEND_LIB_DIR`) environment variable
+/// 3. Arch-specific directory (`R80_SM80_LIB_DIR` / `ONECAT_SM80_LIB_DIR` for `Sm80`,
+///    `R80_SM70_LIB_DIR` / `ONECAT_SM70_LIB_DIR` for `Sm70`)
 /// 4. Directory containing the running executable
 pub fn resolve_backend_library(arch: ArchBackend, search_dirs: &[PathBuf]) -> Option<PathBuf> {
-    let backend_dir = std::env::var_os("ONECAT_BACKEND_LIB_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-    let sm70_dir = std::env::var_os("ONECAT_SM70_LIB_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
+    let env_dir = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|k| std::env::var_os(k).filter(|v| !v.is_empty()))
+            .map(PathBuf::from)
+    };
+    let backend_dir = env_dir(&["R80_BACKEND_LIB_DIR", "ONECAT_BACKEND_LIB_DIR"]);
+    let arch_dir = match arch {
+        ArchBackend::Sm80 => env_dir(&["R80_SM80_LIB_DIR", "ONECAT_SM80_LIB_DIR"]),
+        ArchBackend::Sm70 => env_dir(&["R80_SM70_LIB_DIR", "ONECAT_SM70_LIB_DIR"]),
+        _ => None,
+    };
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf));
-    resolve_backend_library_with_env(
+    resolve_backend_library_dirs(
         arch,
         search_dirs,
         backend_dir.as_deref(),
-        sm70_dir.as_deref(),
+        arch_dir.as_deref(),
         exe_dir.as_deref(),
     )
+}
+
+fn resolve_backend_library_dirs(
+    arch: ArchBackend,
+    search_dirs: &[PathBuf],
+    backend_dir_env: Option<&Path>,
+    arch_dir_env: Option<&Path>,
+    exe_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    let lib_name = arch.backend_lib_name();
+    for dir in search_dirs.iter().map(PathBuf::as_path) {
+        let candidate = dir.join(lib_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    for dir in [backend_dir_env, arch_dir_env, exe_dir]
+        .into_iter()
+        .flatten()
+    {
+        let candidate = dir.join(lib_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 /// Pure, env-free library resolver used by [`resolve_backend_library`] and unit tests.
@@ -240,21 +272,8 @@ pub fn resolve_backend_library_with_env(
     sm70_dir_env: Option<&Path>,
     exe_dir: Option<&Path>,
 ) -> Option<PathBuf> {
-    let lib_name = arch.backend_lib_name();
-    let sm70_dir = sm70_dir_env.filter(|_| arch == ArchBackend::Sm70);
-    for dir in search_dirs.iter().map(PathBuf::as_path) {
-        let candidate = dir.join(lib_name);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    for dir in [backend_dir_env, sm70_dir, exe_dir].into_iter().flatten() {
-        let candidate = dir.join(lib_name);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
+    let arch_dir = sm70_dir_env.filter(|_| arch == ArchBackend::Sm70);
+    resolve_backend_library_dirs(arch, search_dirs, backend_dir_env, arch_dir, exe_dir)
 }
 
 #[cfg(test)]
@@ -303,13 +322,13 @@ mod tests {
     #[test]
     fn backend_lib_names_and_ranges() {
         assert_eq!(ArchBackend::Sm70.arch_name(), "sm70");
-        assert_eq!(ArchBackend::Sm70.backend_lib_name(), "lib1cat_sm70.so");
+        assert_eq!(ArchBackend::Sm70.backend_lib_name(), "libr80_sm70.so");
         assert_eq!(ArchBackend::Sm70.min_sm(), 70);
         assert_eq!(ArchBackend::Sm70.max_sm(), 70);
 
-        assert_eq!(ArchBackend::Sm80.backend_lib_name(), "lib1cat_sm80.so");
-        assert_eq!(ArchBackend::Sm89.backend_lib_name(), "lib1cat_sm89.so");
-        assert_eq!(ArchBackend::Sm90.backend_lib_name(), "lib1cat_sm90.so");
+        assert_eq!(ArchBackend::Sm80.backend_lib_name(), "libr80_sm80.so");
+        assert_eq!(ArchBackend::Sm89.backend_lib_name(), "libr80_sm89.so");
+        assert_eq!(ArchBackend::Sm90.backend_lib_name(), "libr80_sm90.so");
     }
 
     #[test]
@@ -336,7 +355,7 @@ mod tests {
             max_sm: 70,
             caps_mask: sm70.bits(),
             arch_name: "sm70".to_string(),
-            backend_lib: "lib1cat_sm70.so".to_string(),
+            backend_lib: "libr80_sm70.so".to_string(),
         };
         assert_eq!(BackendCapabilities::from_backend_info(&info), sm70);
     }
@@ -349,7 +368,7 @@ mod tests {
         let dir_exe = make_temp_dir("exe");
         let search = std::slice::from_ref(&dir_search);
 
-        let lib_exe = dir_exe.join("lib1cat_sm70.so");
+        let lib_exe = dir_exe.join("libr80_sm70.so");
         fs::write(&lib_exe, b"exe").expect("write exe lib");
 
         // Fallback to exe sibling dir when earlier dirs have no library.
@@ -362,8 +381,8 @@ mod tests {
         );
         assert_eq!(got, Some(lib_exe));
 
-        // ONECAT_SM70_LIB_DIR beats exe dir for Sm70, but is ignored for Sm90.
-        let lib_sm70 = dir_sm70.join("lib1cat_sm70.so");
+        // R80_SM70_LIB_DIR beats exe dir for Sm70, but is ignored for Sm90.
+        let lib_sm70 = dir_sm70.join("libr80_sm70.so");
         fs::write(&lib_sm70, b"sm70").expect("write sm70 lib");
         let got = resolve_backend_library_with_env(
             ArchBackend::Sm70,
@@ -382,8 +401,8 @@ mod tests {
         );
         assert_eq!(got_sm90, None);
 
-        // ONECAT_BACKEND_LIB_DIR beats ONECAT_SM70_LIB_DIR.
-        let lib_backend = dir_backend.join("lib1cat_sm70.so");
+        // R80_BACKEND_LIB_DIR beats R80_SM70_LIB_DIR.
+        let lib_backend = dir_backend.join("libr80_sm70.so");
         fs::write(&lib_backend, b"backend").expect("write backend lib");
         let got = resolve_backend_library_with_env(
             ArchBackend::Sm70,
@@ -395,7 +414,7 @@ mod tests {
         assert_eq!(got, Some(lib_backend));
 
         // Explicit search_dirs beats everything.
-        let lib_search = dir_search.join("lib1cat_sm70.so");
+        let lib_search = dir_search.join("libr80_sm70.so");
         fs::write(&lib_search, b"search").expect("write search lib");
         let got = resolve_backend_library_with_env(
             ArchBackend::Sm70,

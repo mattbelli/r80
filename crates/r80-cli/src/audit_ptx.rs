@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-// 1Cat-vLLM 2.0.0 — Pure-Rust Build-Time SM70 Silicon Hygiene Audit Gate (`onecat audit-ptx`).
+// r80 — Pure-Rust Build-Time Silicon Hygiene Audit Gate (`r80 audit-ptx`).
 //
-// Runs `cuobjdump --dump-resource-usage` and `cuobjdump --list-elf` on compiled SM70
-// artifacts (`lib1cat_sm70.so` or `.o` files) and enforces hard Volta silicon invariants:
+// Runs `cuobjdump --dump-resource-usage` and `cuobjdump --list-elf` on compiled CUDA
+// artifacts (`libr80_sm80.so`, `libr80_sm70.so`, or `.o` files) and enforces hard silicon invariants:
 //   1. Zero local/stack memory spills (`stack + local <= max_lmem`, default 0B).
 //   2. Register count within SM70 occupancy ceiling (`regs <= max_regs`, default 128;
 //      allowlisted high-tile WMMA/GDN/paged-prefill/skinny-MoE kernels up to 255).
@@ -469,7 +469,8 @@ Resource usage:
 
     #[test]
     fn extracts_sm_arches_and_enforces_sm70_only_strict_gate() {
-        let elf_ok = "ELF file    1: lib1cat_sm70.1.sm_70.cubin\nELF file    2: lib1cat_sm70.2.sm_70.cubin\n";
+        let elf_ok =
+            "ELF file    1: libr80_sm70.1.sm_70.cubin\nELF file    2: libr80_sm70.2.sm_70.cubin\n";
         let sms = extract_sm_arches(elf_ok);
         assert_eq!(sms, vec!["70"]);
 
@@ -489,11 +490,11 @@ Resource usage:
 
         // SM80 strict gate and artifact auto-detection.
         assert_eq!(
-            resolve_expected_sm(Path::new("/build/sm80/lib1cat_sm80.so"), None),
+            resolve_expected_sm(Path::new("/build/sm80/libr80_sm80.so"), None),
             "80"
         );
         assert_eq!(
-            resolve_expected_sm(Path::new("/build/cpp/lib1cat_sm70.so"), None),
+            resolve_expected_sm(Path::new("/build/sm70/libr80_sm70.so"), None),
             "70"
         );
         assert_eq!(
@@ -513,11 +514,11 @@ Resource usage:
             0,
         );
         let sms = vec!["70".to_string()];
-        let path = Path::new("/build/cpp/lib1cat_sm70.so");
+        let path = Path::new("/build/sm70/libr80_sm70.so");
         let summary = format_summary_line(path, &rows, &sms, 0, 128);
         assert_eq!(
             summary,
-            "[sm70_ptx_audit] lib1cat_sm70.so: kernels=2 sms=['70'] fails=0 (max_lmem=0B, max_regs=128)"
+            "[sm70_ptx_audit] libr80_sm70.so: kernels=2 sms=['70'] fails=0 (max_lmem=0B, max_regs=128)"
         );
 
         let report = build_json_report(path, &sms, &rows);

@@ -151,7 +151,7 @@ typedef struct OnecatBackendInfo {
   uint32_t max_sm;
   uint32_t caps_mask;
   char arch_name[16];     // e.g. "sm70"
-  char backend_lib[32];   // e.g. "lib1cat_sm70.so"
+  char backend_lib[32];   // e.g. "libr80_sm70.so"
 } OnecatBackendInfo;
 
 OnecatStatus onecat_query_backend_info(OnecatBackendInfo* out);

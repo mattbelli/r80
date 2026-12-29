@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-# 1CatRT 2.0.0 — Pure C++20 / CUDA 12.9 SM80 Ampere Build (Zero Torch, Zero Python).
+# r80 — Pure C++20 / CUDA 12.9 SM80 Ampere Build (Zero Torch, Zero Python).
 cmake_minimum_required(VERSION 3.20)
 
 # Lock Ampere SM80 AOT target before project() initializes CUDA language flags.
 set(CMAKE_CUDA_ARCHITECTURES 80 CACHE STRING "Target CUDA architectures (SM80 Ampere)" FORCE)
 
-project(onecat_sm80 VERSION 2.0.0 LANGUAGES CXX CUDA)
+project(r80_sm80 VERSION 2.0.0 LANGUAGES CXX CUDA)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -58,14 +58,14 @@ file(GLOB_RECURSE ONECAT_KERNEL_SRCS CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_SOURCE_DIR}/kernels/*.cu"
 )
 
-add_library(1cat_sm80 SHARED
+add_library(r80_sm80 SHARED
   ${ONECAT_RUNTIME_SRCS}
   ${ONECAT_COMM_SRCS}
   ${ONECAT_KERNEL_SRCS}
 )
 
-set_target_properties(1cat_sm80 PROPERTIES
-  OUTPUT_NAME "1cat_sm80"
+set_target_properties(r80_sm80 PROPERTIES
+  OUTPUT_NAME "r80_sm80"
   CUDA_ARCHITECTURES "80"
   CUDA_SEPARABLE_COMPILATION OFF
   POSITION_INDEPENDENT_CODE ON
@@ -73,7 +73,7 @@ set_target_properties(1cat_sm80 PROPERTIES
   INSTALL_RPATH "\$ORIGIN"
 )
 
-target_include_directories(1cat_sm80
+target_include_directories(r80_sm80
   PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
   PRIVATE
@@ -81,14 +81,14 @@ target_include_directories(1cat_sm80
 )
 
 # Strict numerical accuracy: NEVER enable --use_fast_math globally.
-target_compile_options(1cat_sm80 PRIVATE
+target_compile_options(r80_sm80 PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-O3 -fPIC -Wall -Wextra -Wno-unused-parameter>
   $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Wno-deprecated-gpu-targets -Xcompiler=-fPIC --expt-relaxed-constexpr>
 )
 
 # HARD INVARIANT: Link ONLY CUDA runtime, cuBLAS, cuBLASLt, rt, pthread, dl.
 # Zero libtorch, zero ATen, zero c10, zero libpython, zero compile-time libnccl.
-target_link_libraries(1cat_sm80 PRIVATE
+target_link_libraries(r80_sm80 PRIVATE
   CUDA::cudart
   CUDA::cublas
   CUDA::cublasLt
@@ -122,7 +122,7 @@ function(onecat_add_test_if_exists target_name base_relpath)
       BUILD_RPATH "\$ORIGIN"
     )
     target_link_libraries(${target_name} PRIVATE
-      1cat_sm80
+      r80_sm80
       CUDA::cudart
       pthread
       m
@@ -171,28 +171,28 @@ onecat_add_test_if_exists(test_sum8_plain "tests/test_sum8_plain")
 onecat_add_test_if_exists(test_gather_positions "tests/test_gather_positions")
 onecat_add_test_if_exists(test_chain_broadcast "tests/test_chain_broadcast")
 
-# ---- Build-Time Hygiene & SM70 Silicon Audit Target ----
-get_filename_component(ONECAT_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
-find_program(ONECAT_BIN
-  NAMES onecat
+# ---- Build-Time Hygiene & SM80 Silicon Audit Target ----
+get_filename_component(R80_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
+find_program(R80_BIN
+  NAMES r80 onecat
   HINTS
-    "${ONECAT_REPO_ROOT}/crates/target/release"
-    "${ONECAT_REPO_ROOT}/target/release"
+    "${R80_REPO_ROOT}/crates/target/release"
+    "${R80_REPO_ROOT}/target/release"
     "${CMAKE_BINARY_DIR}/../cargo-target/release"
-  DOC "Path to compiled 1CatRT 2.0.0 pure-Rust onecat binary"
+  DOC "Path to compiled r80 pure-Rust binary"
 )
-if(NOT ONECAT_BIN)
-  set(ONECAT_BIN "onecat" CACHE FILEPATH "Path to compiled 1CatRT 2.0.0 pure-Rust onecat binary" FORCE)
+if(NOT R80_BIN)
+  set(R80_BIN "r80" CACHE FILEPATH "Path to compiled r80 pure-Rust binary" FORCE)
 endif()
 
 add_custom_target(v2_audit
-  COMMAND bash "${ONECAT_REPO_ROOT}/tools/v2/check_v2_hygiene.sh"
-          --all "${ONECAT_REPO_ROOT}" "${CMAKE_BINARY_DIR}"
+  COMMAND bash "${R80_REPO_ROOT}/tools/v2/check_v2_hygiene.sh"
+          --all "${R80_REPO_ROOT}" "${CMAKE_BINARY_DIR}"
   COMMAND "${CMAKE_COMMAND}" -E env
-          "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:1cat_sm80>:$ENV{LD_LIBRARY_PATH}"
-          "${ONECAT_BIN}" audit-ptx "$<TARGET_FILE:1cat_sm80>" --strict
-  DEPENDS 1cat_sm80
-  WORKING_DIRECTORY "${ONECAT_REPO_ROOT}"
-  COMMENT "Running 1Cat v2 source/ELF hygiene gate & SM80 PTX/SASS zero-spill audit"
+          "LD_LIBRARY_PATH=$<TARGET_FILE_DIR:r80_sm80>:$ENV{LD_LIBRARY_PATH}"
+          "${R80_BIN}" audit-ptx "$<TARGET_FILE:r80_sm80>" --strict
+  DEPENDS r80_sm80
+  WORKING_DIRECTORY "${R80_REPO_ROOT}"
+  COMMENT "Running r80 source/ELF hygiene gate & SM80 PTX/SASS zero-spill audit"
   VERBATIM
 )

@@ -6,7 +6,7 @@
 
 ## Highlights
 
-- **Zero Python, zero PyTorch, zero Triton JIT at serve time:** Single Rust binary (`r80`) linked against AOT-compiled CUDA libraries (`lib1cat_sm80.so` for Ampere, `lib1cat_sm70.so` for Volta), audited for **`0 B` local/stack register spill** (`r80 audit-ptx --strict`).
+- **Zero Python, zero PyTorch, zero Triton JIT at serve time:** Single Rust binary (`r80`) linked against AOT-compiled CUDA libraries (`libr80_sm80.so` for Ampere, `libr80_sm70.so` for Volta), audited for **`0 B` local/stack register spill** (`r80 audit-ptx --strict`).
 - **Dual-architecture & heterogeneous serving:** Run pure Ampere (`A100`, `CMP 170HX`, `RTX 3090 / A6000`), pure Volta (`Tesla V100`), or **mixed `V100 + A100` Pipeline Parallelism** over `tcp://` or QEMU `vsock://` with uneven per-card MoE splits.
 - **Arbitrary multi-card topologies:**
   - `TP = 1, 2, 3, 4, 8` (including `TP=3` P2P `RingFID_FP32`, 8-bit PCIe chain sums, and automatic dimension padding)
@@ -44,17 +44,17 @@ cmake -S csrc/sm80 -B build/sm80 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUD
 cmake --build build/sm80 -j"$(nproc)"
 
 # Build the `r80` binary linked against sm_80
-ONECAT_BACKEND=sm80 ONECAT_SM80_LIB_DIR="$PWD/build/sm80" \
+R80_BACKEND=sm80 R80_SM80_LIB_DIR="$PWD/build/sm80" \
   cargo build --manifest-path crates/Cargo.toml --release --locked --bin r80
 
 # Verify zero register spill (0 B local memory)
-./crates/target/release/r80 audit-ptx build/sm80/lib1cat_sm80.so --strict
+./crates/target/release/r80 audit-ptx build/sm80/libr80_sm80.so --strict
 
 # Probe local GPUs, clocks, ECC, and topology
 ./crates/target/release/r80 doctor
 ```
 
-For Volta (`sm_70`, Tesla V100), build `csrc/sm70` with `-DCMAKE_CUDA_ARCHITECTURES=70` and `ONECAT_BACKEND=sm70`.
+For Volta (`sm_70`, Tesla V100), build `csrc/sm70` with `-DCMAKE_CUDA_ARCHITECTURES=70` and `R80_BACKEND=sm70`.
 
 ### 2. Pack & Serve Using a Profile
 

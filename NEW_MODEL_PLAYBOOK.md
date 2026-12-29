@@ -34,13 +34,13 @@ When adding a kernel under `csrc/sm70/` that also needs to run on Ampere `sm_80`
    - Check `crates/r80-plan/src/capabilities.rs` for `supports_pipeline_parallel` and `plan.rs` for TP=3 auto-pad eligibility.
 3. **Run the CPU-only verification gate** (cap parallel jobs if GPUs are serving live traffic):
    ```bash
-   cmake --build build/sm80 --target 1cat_sm80 test_abi_layout test_sm80_mma_compat -j 20
+   cmake --build build/sm80 --target r80_sm80 test_abi_layout test_sm80_mma_compat -j 20
    ./build/sm80/test_abi_layout && ./build/sm80/test_sm80_mma_compat
    cargo fmt --manifest-path crates/Cargo.toml --all -- --check
    cargo clippy --manifest-path crates/Cargo.toml --workspace --locked --all-targets -j 20 -- -D warnings
    cargo test --manifest-path crates/Cargo.toml --workspace --locked -j 20
    bash tools/v2/check_v2_hygiene.sh --all --strict-fmt . build/sm80
-   ./crates/target/release/r80 audit-ptx build/sm80/lib1cat_sm80.so --strict
+   ./crates/target/release/r80 audit-ptx build/sm80/libr80_sm80.so --strict
    ```
 
 ---

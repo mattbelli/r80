@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// 1Cat-vLLM 2.0.0 — Safe RAII wrappers around lib1cat_sm70.so C ABI.
+// r80 — Safe RAII wrappers around libr80_<arch>.so C ABI.
 
 pub mod ffi;
 mod mapped;
@@ -73,7 +73,7 @@ pub enum OnecatError {
         detail: String,
     },
     #[error(
-        "ABI version mismatch: expected {expected}, native backend library reported {actual}. Install onecat and lib1cat_<arch>.so from the same build"
+        "ABI version mismatch: expected {expected}, native backend library reported {actual}. Install r80 and libr80_<arch>.so from the same build"
     )]
     AbiVersionMismatch { expected: u32, actual: u32 },
     #[error("invalid argument: {0}")]

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — Automated C<->Rust ABI Layout Verification.
-// Queries `onecat_abi_layout_table` from `lib1cat_sm70.so` and asserts exact
+// Queries `onecat_abi_layout_table` from `libr80_<arch>.so` and asserts exact
 // equality against Rust's `size_of::<T>()` and `offset_of!(T, field)`
 // for every `Onecat*Desc` struct and every field.
 

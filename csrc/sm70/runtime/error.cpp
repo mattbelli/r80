@@ -131,7 +131,7 @@ OnecatStatus onecat_query_backend_info(OnecatBackendInfo* out) {
                    static_cast<uint32_t>(ONECAT_CAP_KV_TQ4_QSA_D256);
   std::snprintf(out->arch_name, sizeof(out->arch_name), "%s", "sm70");
   std::snprintf(out->backend_lib, sizeof(out->backend_lib), "%s",
-                "lib1cat_sm70.so");
+                "libr80_sm70.so");
   return ONECAT_OK;
 }
 

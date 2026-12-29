@@ -158,8 +158,8 @@ bool test_abi_and_error() {
              "expected SM70 backend min_sm=70, max_sm=70");
   CHECK_TRUE(std::strcmp(bi.arch_name, "sm70") == 0,
              "expected arch_name == sm70");
-  CHECK_TRUE(std::strcmp(bi.backend_lib, "lib1cat_sm70.so") == 0,
-             "expected backend_lib == lib1cat_sm70.so");
+  CHECK_TRUE(std::strcmp(bi.backend_lib, "libr80_sm70.so") == 0,
+             "expected backend_lib == libr80_sm70.so");
   const uint32_t expected_caps =
       static_cast<uint32_t>(ONECAT_CAP_WMMA_FP16) |
       static_cast<uint32_t>(ONECAT_CAP_NVLINK_P2P_LL) |

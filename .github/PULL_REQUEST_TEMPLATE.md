@@ -27,7 +27,7 @@ PLEASE FILL IN THE PR DESCRIPTION BELOW BEFORE REQUESTING REVIEW.
 - [ ] `cargo clippy --manifest-path crates/Cargo.toml --workspace --locked --all-targets -- -D warnings`
 - [ ] `cargo test --manifest-path crates/Cargo.toml --workspace --locked`
 - [ ] `ctest --test-dir build/sm80 --output-on-failure` (or `test_abi_layout` on CPU)
-- [ ] `r80 audit-ptx build/sm80/lib1cat_sm80.so --strict` (`sms=['80']`, `max_lmem == 0B`)
+- [ ] `r80 audit-ptx build/sm80/libr80_sm80.so --strict` (`sms=['80']`, `max_lmem == 0B`)
 - [ ] DCO sign-off on all commits (`git commit -s`)
 
 ### Benchmark / Quality Evidence (required for runtime or kernel changes)

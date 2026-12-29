@@ -30,7 +30,7 @@ Audit of all 161 files in `csrc/sm70/`:
 ### Tiered Strategy
 - **Phase 1A (Full-ABI Zero-Spill `sm_80` Foundation)**:
   - Introduce `csrc/sm80/kernels/common/sm80_mma_compat.cuh` implementing bit-exact, zero-spill (`lmem == 0B`) quadpair `__shfl_sync` + FP32 FMA replacements for all 3 Volta primitives (`m8n8k4.{rc,rr,cr}`), verified by a CPU 32-lane bit-exact unit test (`test_sm80_mma_compat`).
-  - Port `csrc/sm80/` (`lib1cat_sm80.so`, `-DCMAKE_CUDA_ARCHITECTURES=80`) with native `sm_80` cuBLASLt TensorOp BF16/FP16 (`bf16_linear.cu`, `fp16_cublas.cu`), TP=3 + BF16 + `HostShmAllreduce` P2P=0 support in `csrc/sm80/comm/`, and `onecat_query_backend_info()` reporting `sm80`, `min_sm=80`, `max_sm=86`, `ONECAT_CAP_BF16_NATIVE`.
+  - Port `csrc/sm80/` (`libr80_sm80.so`, `-DCMAKE_CUDA_ARCHITECTURES=80`) with native `sm_80` cuBLASLt TensorOp BF16/FP16 (`bf16_linear.cu`, `fp16_cublas.cu`), TP=3 + BF16 + `HostShmAllreduce` P2P=0 support in `csrc/sm80/comm/`, and `onecat_query_backend_info()` reporting `sm80`, `min_sm=80`, `max_sm=86`, `ONECAT_CAP_BF16_NATIVE`.
 - **Phase 1B (Native Ampere `sm_80` TensorCore Core Kernels — Pure C ABI Extensions)**:
   - Pure-CUDA `sm_80` native TensorCore kernels (zero Torch/ATen, 3-way ABI lockstep):
     1. **FITQ 1.0 / 2.0 MoE** (`mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32` + `ldmatrix` + 4-stage `cp.async`)
@@ -69,7 +69,7 @@ Audit of all 161 files in `csrc/sm70/`:
   1. AOT `sm_80` build (`cmake --build build/sm80`), `test_abi_layout`, `test_sm80_mma_compat`.
   2. `cargo fmt --all -- --check`, `cargo clippy --workspace --locked --all-targets -- -D warnings`, `cargo test --workspace --locked`, `cargo build --release --locked --bin r80`.
   3. `bash tools/v2/check_v2_hygiene.sh --all --strict-fmt . build/sm80` and `--check-elf`.
-  4. `r80 audit-ptx build/sm80/lib1cat_sm80.so --strict` (`sms=['80']`, `max_lmem == 0B`, `fails=0`).
+  4. `r80 audit-ptx build/sm80/libr80_sm80.so --strict` (`sms=['80']`, `max_lmem == 0B`, `fails=0`).
 - **Hardware Sign-Off Gates**:
   - 3× A100 80GB (`TP=3, P2P=1`): CTests, `RingFID_FP32` / 8-bit sum parity, DeepSeek-V4.1-Flash & Mistral 5 Flash greedy parity + Track A/B throughput.
   - 8× CMP 170HX (`TP=4 × PP=2, P2P=0`): `HostShmAllreduce` latency & bit-exactness, end-to-end serving.

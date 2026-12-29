@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// 1Cat-vLLM 2.0.0 — Safe, typed Rust primitive layer over lib1cat_sm70.so.
+// r80 — Safe, typed Rust primitive layer over libr80_<arch>.so.
 //
 // All raw CUDA/C ABI `unsafe` blocks live inside `r80-ops` and `r80-sys`
 // so `r80-models` and `r80-engine` execute every SM70 kernel, VRAM op,

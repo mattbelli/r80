@@ -635,7 +635,7 @@ check_elf() {
     else
       ok "ELF DT_NEEDED clean (0 libtorch, 0 libpython): $(basename "$bin")"
     fi
-  done < <(find "$build_dir" -maxdepth 3 \( -name 'lib1cat_sm70.so*' -o -name 'lib1cat_sm80.so*' -o -name 'onecat' -o -name 'test_sm70_*' -o -name 'test_sm80_*' \) -type f -executable -print0 2>/dev/null)
+  done < <(find "$build_dir" -maxdepth 3 \( -name 'libr80_sm70.so*' -o -name 'libr80_sm80.so*' -o -name 'r80' -o -name 'test_sm70_*' -o -name 'test_sm80_*' \) -type f -executable -print0 2>/dev/null)
 
   if [ "$checked" -eq 0 ]; then
     err "No built v2 binaries found under $build_dir"

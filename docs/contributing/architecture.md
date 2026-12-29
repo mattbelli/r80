@@ -85,17 +85,17 @@ cmake --build build/sm80 -j"$(nproc)"
 ctest --test-dir build/sm80 --output-on-failure
 
 # 2. Rust format, clippy (-D warnings), workspace tests & release binary
-ONECAT_BACKEND=sm80 ONECAT_SM80_LIB_DIR="$PWD/build/sm80" \
+R80_BACKEND=sm80 R80_SM80_LIB_DIR="$PWD/build/sm80" \
   cargo fmt --manifest-path crates/Cargo.toml --all -- --check
-ONECAT_BACKEND=sm80 ONECAT_SM80_LIB_DIR="$PWD/build/sm80" \
+R80_BACKEND=sm80 R80_SM80_LIB_DIR="$PWD/build/sm80" \
   cargo clippy --manifest-path crates/Cargo.toml --workspace --locked --all-targets -- -D warnings
-ONECAT_BACKEND=sm80 ONECAT_SM80_LIB_DIR="$PWD/build/sm80" \
+R80_BACKEND=sm80 R80_SM80_LIB_DIR="$PWD/build/sm80" \
   cargo test --manifest-path crates/Cargo.toml --workspace --locked
-ONECAT_BACKEND=sm80 ONECAT_SM80_LIB_DIR="$PWD/build/sm80" \
+R80_BACKEND=sm80 R80_SM80_LIB_DIR="$PWD/build/sm80" \
   cargo build --manifest-path crates/Cargo.toml --release --locked --bin r80
 
 # 3. Compile-time PTX spill audit (lmem == 0B) & hygiene gate
 LD_LIBRARY_PATH="$PWD/build/sm80:${LD_LIBRARY_PATH:-}" \
-  crates/target/release/r80 audit-ptx --strict build/sm80/lib1cat_sm80.so
+  crates/target/release/r80 audit-ptx --strict build/sm80/libr80_sm80.so
 bash tools/v2/check_v2_hygiene.sh --all --strict-fmt . build/sm80
 ```

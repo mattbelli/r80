@@ -23,7 +23,7 @@ When submitting a report, please include:
 
 ## Threat Model & Hardening Guidelines
 
-`r80` ships as a single native Rust executable (`r80`) paired with an AOT-compiled CUDA shared library (`lib1cat_sm80.so` or `lib1cat_sm70.so`), with zero Python runtime and zero pickle deserialization. Operators deploying `r80 serve` or `r80 router` should apply the following boundaries:
+`r80` ships as a single native Rust executable (`r80`) paired with an AOT-compiled CUDA shared library (`libr80_sm80.so` or `libr80_sm70.so`), with zero Python runtime and zero pickle deserialization. Operators deploying `r80 serve` or `r80 router` should apply the following boundaries:
 
 1. **HTTP / SSE API Exposure (`r80-serve`)**
    - Always configure `--api-key` and terminate TLS behind a reverse proxy or private network mesh when serving beyond `127.0.0.1`. Mutating admin/control endpoints (`/v1/sleep`, `/v1/wake`, `/v1/load_lora_adapter`, `/v1/unload_lora_adapter`, and router `/v1/router/workers`) fail closed with HTTP 403 unless `--api-key` is configured.

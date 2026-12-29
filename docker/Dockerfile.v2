@@ -41,13 +41,13 @@ RUN cmake -S "csrc/${TARGET_BACKEND}" -B /build/cpp -G Ninja \
     && bash tools/v2/check_v2_hygiene.sh --check-elf /build/cpp
 
 # 3. Compile pure-Rust 2024 `r80` binary & run PTX/SASS zero-spill audit (lmem == 0B)
-ENV ONECAT_BACKEND=${TARGET_BACKEND} \
-    ONECAT_BACKEND_LIB_DIR=/build/cpp \
-    ONECAT_RELEASE_BUILD=1 \
+ENV R80_BACKEND=${TARGET_BACKEND} \
+    R80_BACKEND_LIB_DIR=/build/cpp \
+    R80_RELEASE_BUILD=1 \
     CARGO_TARGET_DIR=/build/cargo-target
 RUN cargo build --manifest-path crates/Cargo.toml --release --locked --bin r80 \
     && bash tools/v2/check_v2_hygiene.sh --check-elf /build/cargo-target/release \
-    && LD_LIBRARY_PATH=/build/cpp /build/cargo-target/release/r80 audit-ptx "/build/cpp/lib1cat_${TARGET_BACKEND}.so" --strict
+    && LD_LIBRARY_PATH=/build/cpp /build/cargo-target/release/r80 audit-ptx "/build/cpp/libr80_${TARGET_BACKEND}.so" --strict
 
 # ---------------------------------------------------------------------------
 # Stage 2: Minimal CUDA 12.8 Runtime Image (zero Python, zero libtorch)
@@ -73,13 +73,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && useradd --uid "${R80_UID}" --gid r80 --create-home --shell /usr/sbin/nologin r80 \
     && install -d -m 0775 -o r80 -g r80 /var/cache/r80 /var/cache/r80/packs
 
-COPY --from=builder "/build/cpp/lib1cat_${TARGET_BACKEND}.so" "/usr/local/lib/lib1cat_${TARGET_BACKEND}.so"
+COPY --from=builder "/build/cpp/libr80_${TARGET_BACKEND}.so" "/usr/local/lib/libr80_${TARGET_BACKEND}.so"
 COPY --from=builder /build/cargo-target/release/r80 /usr/local/bin/r80
 COPY LICENSE NOTICE /usr/local/share/licenses/r80/
 RUN ldconfig
 
 ENV LD_LIBRARY_PATH=/usr/local/lib:${LD_LIBRARY_PATH} \
-    ONECAT_BACKEND_LIB_DIR=/usr/local/lib \
+    R80_BACKEND_LIB_DIR=/usr/local/lib \
     ONECAT_CACHE_DIR=/var/cache/r80/packs
 VOLUME ["/models", "/var/cache/r80"]
 EXPOSE 8000
