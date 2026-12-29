@@ -209,18 +209,20 @@ fn prepare_v41_rep_layer(
             let k = format!("{lp}.attn.indexer.{sub}");
             out.push(prepare_rep_fp16_entry(store, &k, k.clone())?);
         }
-        // Replicate indexer wq_b & weights_proj when 32 indexer heads don't divide tp (e.g. TP=3).
-        let wpk = format!("{lp}.attn.indexer.weights_proj.weight");
-        if let Some(wpm) = store.meta(&wpk)
-            && !wpm.shape[0].is_multiple_of(tp)
-        {
-            out.extend(prepare_rep_fp8_linear_entries(
-                store,
-                &format!("{lp}.attn.indexer.wq_b"),
-                &format!("{lp}.attn.indexer.wq_b"),
-            )?);
-            out.push(prepare_rep_fp16_entry(store, &wpk, wpk.clone())?);
-        }
+    }
+    // Every layer with an index has `wq_b` and `weights_proj`, also those that read the keys of an
+    // earlier layer and so have no `wk` (24, 28, 32, 36). Replicated when the 32 heads do not
+    // divide by the cards (TP=3), sharded in `prepare_v41_non_expert_sharded_layer` otherwise.
+    let wpk = format!("{lp}.attn.indexer.weights_proj.weight");
+    if let Some(wpm) = store.meta(&wpk)
+        && !wpm.shape[0].is_multiple_of(tp)
+    {
+        out.extend(prepare_rep_fp8_linear_entries(
+            store,
+            &format!("{lp}.attn.indexer.wq_b"),
+            &format!("{lp}.attn.indexer.wq_b"),
+        )?);
+        out.push(prepare_rep_fp16_entry(store, &wpk, wpk.clone())?);
     }
     let gk = format!("{lp}.ffn.gate.weight");
     out.push(prepare_rep_fp16_entry(store, &gk, gk.clone())?);

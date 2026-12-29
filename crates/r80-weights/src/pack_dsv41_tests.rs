@@ -496,3 +496,45 @@ fn a_fitq2_folder_that_the_engine_cannot_run_is_refused() {
     let no_rest = error(&dir);
     assert!(no_rest.contains("no released/"), "{no_rest}");
 }
+
+#[test]
+fn layers_that_read_the_index_keys_of_another_layer_keep_their_own_index() {
+    let tmp = TmpGuard::new("index");
+    let file = tmp.0.join("model.safetensors");
+    let mut items = Vec::new();
+    push_layer(&mut items, "layers.0");
+    let p = "layers.0.attn.indexer";
+    items.push((
+        format!("{p}.wq_b.weight"),
+        "F8_E4M3",
+        vec![64, 32],
+        vec![0x38; 64 * 32],
+    ));
+    items.push((
+        format!("{p}.wq_b.scale"),
+        "F8_E8M0",
+        vec![2, 1],
+        vec![127u8; 2],
+    ));
+    items.push((
+        format!("{p}.weights_proj.weight"),
+        "BF16",
+        vec![32, 32],
+        bf16(&vec![0.5; 32 * 32]),
+    ));
+    write_st(&file, &items);
+    let store = RawSafetensorsStore::open(&tmp.0).unwrap();
+    let on_all_cards = |tp: usize| -> Vec<String> {
+        let entries = prepare_v41_rep_layer(&store, 0, tp).unwrap();
+        let names = entries.into_iter().map(|e| e.name);
+        names.filter(|n| n.contains("indexer")).collect()
+    };
+    let whole = [
+        "wq_b.weight",
+        "wq_b.weight_scale_inv",
+        "weights_proj.weight",
+    ];
+    assert_eq!(on_all_cards(3), whole.map(|n| format!("{p}.{n}")));
+    // Two cards share the 32 heads, so nothing of the index is on both.
+    assert!(on_all_cards(2).is_empty());
+}

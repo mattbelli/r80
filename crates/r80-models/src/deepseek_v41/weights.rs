@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use r80_ops::mem as ops_mem;
 use r80_ops::moe as ops_moe;
 use r80_ops::{
@@ -246,28 +246,29 @@ pub(super) fn bind_stage_layers(
         });
 
         let indexer = if dsv41_is_index_source(l) {
-            if let Some(idx_wqb) =
-                LinearWeight::resolve_opt(arena, &format!("{lp}.attn.indexer.wq_b"))
-            {
-                let (wp_meta, wp_ptr) =
-                    arena.get(&format!("{lp}.attn.indexer.weights_proj.weight"))?;
-                local_idx_heads = wp_meta.shape.first().copied().unwrap_or(8) as i32;
-                idx_dim = (idx_wqb.out_features() / local_idx_heads.max(1)).max(1);
-                let wk = LinearWeight::resolve_opt(arena, &format!("{lp}.attn.indexer.wk"));
-                let k_norm = arena
-                    .get_opt(&format!("{lp}.attn.indexer.k_norm.weight"))
-                    .map_or(DevicePtr::null(), |(_, p)| DevicePtr::from_raw(p));
-                let idx_slot = comp_cache_slot.unwrap_or(0);
-                Some(MlaIndexerWeights {
-                    wq_b: idx_wqb,
-                    weights_proj: DevicePtr::from_raw(wp_ptr),
-                    wk,
-                    k_norm,
-                    idx_cache_slot: idx_slot,
-                })
-            } else {
-                None
-            }
+            // Without its index a layer would silently go on with the picks of the layer before.
+            let idx_wqb = LinearWeight::resolve_opt(arena, &format!("{lp}.attn.indexer.wq_b"))
+                .with_context(|| {
+                    format!(
+                        "the pack lacks {lp}.attn.indexer.wq_b (3-card packs made before 2026-12-30 \
+                         do for layers 24, 28, 32 and 36): pack the model again"
+                    )
+                })?;
+            let (wp_meta, wp_ptr) = arena.get(&format!("{lp}.attn.indexer.weights_proj.weight"))?;
+            local_idx_heads = wp_meta.shape.first().copied().unwrap_or(8) as i32;
+            idx_dim = (idx_wqb.out_features() / local_idx_heads.max(1)).max(1);
+            let wk = LinearWeight::resolve_opt(arena, &format!("{lp}.attn.indexer.wk"));
+            let k_norm = arena
+                .get_opt(&format!("{lp}.attn.indexer.k_norm.weight"))
+                .map_or(DevicePtr::null(), |(_, p)| DevicePtr::from_raw(p));
+            let idx_slot = comp_cache_slot.unwrap_or(0);
+            Some(MlaIndexerWeights {
+                wq_b: idx_wqb,
+                weights_proj: DevicePtr::from_raw(wp_ptr),
+                wk,
+                k_norm,
+                idx_cache_slot: idx_slot,
+            })
         } else {
             None
         };
