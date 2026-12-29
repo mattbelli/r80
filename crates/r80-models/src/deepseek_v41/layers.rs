@@ -213,7 +213,16 @@ pub(super) struct LayerStep<'a> {
     pub(super) comm: Option<&'a Comm>,
     pub(super) dims: GraphCaptureDims,
     pub(super) end_layer: usize,
+    /// Nobody reads what the last layer hands on, only the context it writes.
+    pub(super) stops_early: bool,
     pub(super) stream: OnecatStream,
+}
+
+impl LayerStep<'_> {
+    /// True when the step is over as soon as the attention of layer `li` has written its context.
+    pub(super) fn ends_after_attention(&self, li: usize) -> bool {
+        self.stops_early && li + 1 == self.end_layer
+    }
 }
 
 impl DeepseekV41Rank {
@@ -323,7 +332,7 @@ impl DeepseekV41Rank {
         }
     }
 
-    /// All layers of a prompt step in two halves of its rows.
+    /// The layers of a prompt step in two halves of its rows.
     pub(super) fn forward_layers_in_halves(&mut self, step: &LayerStep<'_>) -> Result<()> {
         let done = self.run_halves(step);
         self.halves.leave();
@@ -352,9 +361,15 @@ impl DeepseekV41Rank {
                     self.close_layer(li - 1, part, out_fp32, true)?;
                 }
                 self.run_attention_part(li, part, true, &mut blocks_listed)?;
+                if step.ends_after_attention(li) {
+                    continue;
+                }
                 self.halves.send_sums(half, stream, |exchange| {
                     self.sum_attention(part.comm, rows[half], exchange)
                 })?;
+            }
+            if step.ends_after_attention(li) {
+                return Ok(());
             }
             for (half, part) in steps.iter().enumerate() {
                 self.halves.enter(half, split);

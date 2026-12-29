@@ -324,3 +324,33 @@ fn bench_stage3_dspark5_and_verify6() -> Result<()> {
 fn bench_stage0_verify6() -> Result<()> {
     run_stage_verify6_and_dspark_bench("Stage0", 0, false)
 }
+
+#[test]
+fn layers_after_the_last_context_source_are_late() -> Result<()> {
+    let cfg = |layers: usize| {
+        ModelConfig::from_json_value(&serde_json::json!({
+            "architectures": ["DeepseekV41ForCausalLM"],
+            "model_type": "deepseek_v41",
+            "text_config": {
+                "model_type": "deepseek_v41_text",
+                "vocab_size": 129_408,
+                "hidden_size": 5_120,
+                "moe_intermediate_size": 2_304,
+                "num_hidden_layers": layers,
+                "num_attention_heads": 72,
+                "num_key_value_heads": 1,
+                "head_dim": 512,
+                "n_routed_experts": 384,
+                "num_experts_per_tok": 6
+            }
+        }))
+    };
+    let deepseek = cfg(40)?;
+    let late = super::late_layers(&deepseek).ok_or_else(|| anyhow::anyhow!("no late layers"))?;
+    assert_eq!((late.first, late.end), (21, 40));
+    assert_eq!(late.reach(21), 2_560);
+    // The drafter reads what goes into the last three layers.
+    assert!((37..40).all(|layer| late.reach(layer) >= super::types::DSPARK_RING_LEN as usize));
+    assert_eq!(super::late_layers(&cfg(44)?), None);
+    Ok(())
+}

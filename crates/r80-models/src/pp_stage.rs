@@ -407,6 +407,23 @@ impl PpStageRunner {
         }
     }
 
+    /// Reads a prompt chunk without the layers from `stop` on (see [`crate::LateLayers`]).
+    pub fn forward_prompt_until(
+        &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        dims: GraphCaptureDims,
+        stop: usize,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        match self {
+            Self::DeepseekV41(r) => r.forward_prompt_until(sess, comm, dims, stop, stream),
+            Self::Mistral5(_) | Self::GlmLoop(_) => {
+                bail!("every layer of this model writes context for all later tokens")
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn forward_prepared_layer_range(
         &mut self,

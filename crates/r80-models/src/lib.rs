@@ -6,6 +6,7 @@ pub mod deepseek_v41;
 pub mod gemma4;
 pub mod glm_loop;
 pub mod inkling2;
+mod late_layers;
 mod linear_weight;
 pub mod llama_qwen;
 pub mod mistral5;
@@ -29,10 +30,11 @@ pub use blocks::{
     CANCEL_PACER_MIN_TOKENS, ForwardOutcome, LayerCancelPacer, PoolingStrategy, SpecGpuTiming,
     StepCancelContext, StepCancelGate, decode_f32_base64, encode_f32_base64, pool_and_normalize,
 };
-pub use deepseek_v41::DeepseekV41Rank;
+pub use deepseek_v41::{DeepseekV41Rank, late_layers};
 pub use gemma4::Gemma4Rank;
 pub use glm_loop::GlmLoopRank;
 pub use inkling2::Inkling2Rank;
+pub use late_layers::LateLayers;
 pub use linear_weight::LinearWeight;
 pub use llama_qwen::LlamaQwenRank;
 pub use mistral5::Mistral5Rank;

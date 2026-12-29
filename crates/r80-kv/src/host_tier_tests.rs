@@ -69,7 +69,7 @@ fn a_snapshot_goes_to_ram_while_its_blocks_stay_on_the_cards() {
 
     let found = pool.peek_prefix_keys_with_l2(&hashes);
     assert_eq!((found.l1_blocks, found.l2_blocks), (8, 0));
-    assert_eq!(pool.deepest_host_snapshot(&found), Some(8));
+    assert_eq!(pool.deepest_host_snapshot(&found, |_| true), Some(8));
     let restore = pool.plan_snapshot_restore(hashes[7], 3).unwrap();
     assert_eq!(restore.host_snapshot_slot, Some(host_slot));
     assert_eq!(restore.dst_gdn_snapshot_slot, Some(3));

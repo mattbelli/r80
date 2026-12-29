@@ -7,6 +7,7 @@ use std::thread;
 
 use anyhow::{Context, Result};
 use r80_kv::{PagedKvPool, SparseCheckpointPolicy};
+use r80_models::LateLayers;
 use r80_plan::{EngineConfig, ModelConfig, PdRole, SM70ExecutionPlan};
 
 use crate::pd_disagg::PdOrchestrator;
@@ -166,6 +167,20 @@ pub(super) fn start_pp_engine(
     })
 }
 
+/// The layers that chunks far in front of a prompt's end can do without. All layers have to run on the same cards, and
+/// a node that hands its state on has to have all of it. `ONECAT_DSV41_LATE_DROP=0` switches this off.
+fn late_layers_to_drop(cfg: &ModelConfig, pp_size: usize, role: PdRole) -> Option<LateLayers> {
+    let wanted = std::env::var("ONECAT_DSV41_LATE_DROP").map_or(true, |v| v != "0");
+    let layers = r80_models::late_layers(cfg)
+        .filter(|_| wanted && pp_size <= 1 && role == PdRole::Colocated)?;
+    tracing::info!(
+        first = layers.first,
+        reach = layers.reach(layers.first),
+        "long prompts skip the late layers except in front of a boundary"
+    );
+    Some(layers)
+}
+
 /// Constructs the PP `ContinuousScheduler`, enforcing the critical `PdRole::Decode` prefix-cache
 /// invariant: keep `UnifiedRadixCache` active for ALL prompt + generated decode blocks (99%+
 /// multi-turn delta-KV skips), skip `HybridPrefixCache` (no FlashStates Unit Eviction of PD
@@ -209,7 +224,8 @@ pub(super) fn build_pp_scheduler(
     .with_sm_major(super::types::parse_sm_major(&plan.sm_version))
     .with_disable_local_prefill_prefix_reuse(
         pd_role == PdRole::Decode && has_recurrent_prefix_state,
-    );
+    )
+    .with_late_layers(late_layers_to_drop(model_cfg, plan.pp_size, pd_role));
 
     if pd_role != PdRole::Decode
         && allow_prefix_reuse

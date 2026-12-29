@@ -2,6 +2,7 @@
 // 1Cat-vLLM 2.0.0 — ModelRunner implementation for DeepseekV41Rank (prepare, graph capture/replay, forward).
 
 use std::ffi::c_void;
+use std::ops::Range;
 use std::ptr;
 
 use anyhow::Result;
@@ -23,7 +24,8 @@ use super::DeepseekV41Rank;
 use super::layers::LayerStep;
 use super::profile::ProfileBucket;
 use super::types::{
-    DSV41_ENGRAM_HEADS, DSV41_ENGRAM_ROW_BYTES, DSV41_IMAGE_TOKEN_ID, DSV41_RMS_EPS,
+    DSV41_CAND_SOURCE_LAYER, DSV41_ENGRAM_HEADS, DSV41_ENGRAM_ROW_BYTES, DSV41_IMAGE_TOKEN_ID,
+    DSV41_RMS_EPS,
 };
 
 impl DeepseekV41Rank {
@@ -193,6 +195,63 @@ impl DeepseekV41Rank {
         cancel: Option<StepCancelContext<'_>>,
         stream: OnecatStream,
     ) -> Result<ForwardOutcome> {
+        self.run_layer_range(
+            sess,
+            comm,
+            dims,
+            logit_token_indices,
+            start_li..end_li,
+            (run_ingress, run_egress),
+            false,
+            cancel,
+            stream,
+        )
+    }
+
+    /// Reads a prompt chunk without the layers from `stop` on, for chunks so far in front of the next boundary that
+    /// nobody looks at the windows of these layers (see `LateLayers`). There is no output. Layer `stop - 1` only
+    /// writes its context, its experts have no reader either.
+    pub fn forward_prompt_until(
+        &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        dims: GraphCaptureDims,
+        stop: usize,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            self.is_first_stage() && self.is_last_stage() && stop > DSV41_CAND_SOURCE_LAYER,
+            "a prompt chunk cannot stop before layer {stop} here"
+        );
+        self.run_layer_range(
+            sess,
+            comm,
+            dims,
+            None,
+            0..stop,
+            (true, false),
+            true,
+            None,
+            stream,
+        )?;
+        Ok(())
+    }
+
+    /// `ends`: whether the slice starts with the stage ingress and ends with its egress.
+    #[allow(clippy::too_many_arguments)]
+    fn run_layer_range(
+        &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        dims: GraphCaptureDims,
+        logit_token_indices: Option<&[i32]>,
+        layers: Range<usize>,
+        ends: (bool, bool),
+        stops_early: bool,
+        cancel: Option<StepCancelContext<'_>>,
+        stream: OnecatStream,
+    ) -> Result<ForwardOutcome> {
+        let (run_ingress, run_egress) = ends;
         let GraphCaptureDims {
             num_tokens,
             max_blocks_per_seq,
@@ -225,15 +284,14 @@ impl DeepseekV41Rank {
                 if let Some(dv) = self.dsv41_vision.as_mut() {
                     let staged = self.step_io.take_staged_vision_inputs();
                     if !staged.is_empty() {
-                        let work: Vec<r80_vision::deepseek_vit::DeepseekV41VisionWork<'_>> =
-                            staged
-                                .iter()
-                                .map(|vi| r80_vision::deepseek_vit::DeepseekV41VisionWork {
-                                    image: &vi.image,
-                                    content_hash: vi.content_hash,
-                                    step_token_positions: &vi.step_token_positions,
-                                })
-                                .collect();
+                        let work: Vec<r80_vision::deepseek_vit::DeepseekV41VisionWork<'_>> = staged
+                            .iter()
+                            .map(|vi| r80_vision::deepseek_vit::DeepseekV41VisionWork {
+                                image: &vi.image,
+                                content_hash: vi.content_hash,
+                                step_token_positions: &vi.step_token_positions,
+                            })
+                            .collect();
                         // Nothing uses the layers' buffers before the residual streams start.
                         let idle = [&self.d_hidden_fp32, &self.d_moe_workspace];
                         dv.encode_and_scatter(
@@ -278,17 +336,18 @@ impl DeepseekV41Rank {
 
         // `d_pre_a` holds the delayed pre-mix entering each layer (initially [1,0,0,0] or received).
         let num_layers = self.layers.len();
-        let slice_end = end_li.min(num_layers);
-        let slice_start = start_li.min(slice_end);
+        let slice_end = layers.end.min(num_layers);
+        let slice_start = layers.start.min(slice_end);
         let step = LayerStep {
             sess,
             comm,
             dims,
             end_layer: slice_end,
+            stops_early,
             stream,
         };
         let halves = self.runs_in_halves(num_tokens);
-        let all_at_once = run_ingress && run_egress && cancel.is_none();
+        let all_at_once = run_ingress && (run_egress || stops_early) && cancel.is_none();
         anyhow::ensure!(
             if halves {
                 all_at_once
@@ -312,6 +371,9 @@ impl DeepseekV41Rank {
                 return Ok(ForwardOutcome::Aborted);
             }
             self.run_attention_part(li, &step, li > slice_start, &mut blocks_listed)?;
+            if step.ends_after_attention(li) {
+                break;
+            }
             let fuse_sum = self.can_fuse_ll_ar_mhc(comm, num_tokens);
             if !fuse_sum {
                 self.sum_attention(comm, num_tokens, stream)?;
@@ -324,6 +386,9 @@ impl DeepseekV41Rank {
             pacer.after_layer(li, stream)?;
         }
         if !run_egress {
+            if stops_early && let Some(p) = &self.layer_profiler {
+                p.end_step(num_tokens);
+            }
             return Ok(ForwardOutcome::Completed(ptr::null()));
         }
         if pacer.check_before_head(num_layers) {

@@ -39,13 +39,12 @@ impl ContinuousScheduler {
         let mut pinned_restore_hashes = Vec::new();
         let mut pending_gdn_saves = Vec::new();
         let mut ngram_prefix_seeds = Vec::new();
+        let mut prompt_stop = Some(0);
         let mut seqs = Vec::new();
         let mut block_tables_tmp: Vec<Vec<i32>> = Vec::new();
 
         let mut remaining_budget = budget;
-        let mut max_q_len = 0i32;
-        let mut max_kv_len = 0i32;
-        let mut max_blocks = 1usize;
+        let (mut max_q_len, mut max_kv_len, mut max_blocks) = (0i32, 0i32, 1usize);
         let use_mtp = self.mtp_steps > 0;
         let (tail_reserve, hold_tails) = self.pp_prefill_tail_reserve(budget);
         if hold_tails {
@@ -223,6 +222,7 @@ impl ContinuousScheduler {
                 });
             }
 
+            prompt_stop = self.stop_chunk(idx, end, prompt_stop);
             self.maybe_plan_gdn_save(idx, end, &mut save_gdn_copies, &mut pending_gdn_saves);
             let bt = self.kv_pool.block_table(seq_id).unwrap_or(&[]).to_vec();
             max_blocks = max_blocks.max(bt.len());
@@ -289,6 +289,7 @@ impl ContinuousScheduler {
             pinned_restore_hashes,
             pending_gdn_saves,
             ngram_prefix_seeds,
+            prompt_stop,
         })
     }
 
@@ -372,9 +373,7 @@ impl ContinuousScheduler {
         let mut seqs = Vec::with_capacity(candidates.len());
         let mut block_tables_tmp: Vec<Vec<i32>> = Vec::with_capacity(candidates.len());
 
-        let mut max_q_len = 0i32;
-        let mut max_kv_len = 0i32;
-        let mut max_blocks = 1usize;
+        let (mut max_q_len, mut max_kv_len, mut max_blocks) = (0i32, 0i32, 1usize);
         let use_mtp = self.mtp_steps > 0;
 
         for (idx, forced) in candidates {
@@ -530,6 +529,7 @@ impl ContinuousScheduler {
             pinned_restore_hashes: Vec::new(),
             pending_gdn_saves: Vec::new(),
             ngram_prefix_seeds: Vec::new(),
+            prompt_stop: None,
         })
     }
 
@@ -789,6 +789,7 @@ impl ContinuousScheduler {
             pinned_restore_hashes: Vec::new(),
             pending_gdn_saves: Vec::new(),
             ngram_prefix_seeds: Vec::new(),
+            prompt_stop: None,
         })
     }
 }

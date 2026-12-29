@@ -693,6 +693,7 @@ mod tests {
             hicache_evict_ops: Vec::new(),
             hicache_prefetch_ops: Vec::new(),
             ngram_prefix_seeds: Vec::new(),
+            prompt_stop: None,
             penalty_csr: None,
         })
     }
@@ -754,8 +755,7 @@ mod tests {
         let buckets = [1, 2, 4, 8];
         let mut vision_step = dummy_step(1, false);
         if let ScheduledWork::Standard(ref mut s) = vision_step {
-            let img =
-                std::sync::Arc::new(r80_vision::RgbImage::solid(28, 28, [1, 2, 3]).unwrap());
+            let img = std::sync::Arc::new(r80_vision::RgbImage::solid(28, 28, [1, 2, 3]).unwrap());
             s.input.vision_inputs.push(r80_models::VisionStepInput {
                 image: img,
                 video_frames: Vec::new(),

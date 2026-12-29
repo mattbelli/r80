@@ -254,6 +254,8 @@ impl ContinuousScheduler {
             periodic_checkpoints: job.periodic_checkpoints,
             split_checkpoints: job.split_checkpoints,
             prompt_processed: job.computed_tokens,
+            // Lanes run all layers.
+            late_exact_from: self.late_exact_from(job.restored_prefix_hash),
             initial_uncached_tokens,
             admitted_at: Instant::now(),
             last_token_at: None,
@@ -344,14 +346,14 @@ impl ContinuousScheduler {
             if m.l2_blocks > 0 {
                 return false;
             }
-            let l1 = self.peek_matched_prefix_blocks(&m.hashes[..m.l1_blocks]);
+            let l1 = self.peek_matched_prefix_blocks(&m.hashes[..m.l1_blocks], prompt_len);
             (
                 l1,
                 self.kv_pool.count_unpinned_prefix_blocks(&m.hashes[..l1]),
             )
         } else {
             let res = self.peek_resident_hashes(toks, imgs, tenant);
-            let mb = self.peek_matched_prefix_blocks(&res);
+            let mb = self.peek_matched_prefix_blocks(&res, prompt_len);
             (mb, self.kv_pool.count_unpinned_prefix_blocks(&res[..mb]))
         };
         let cached_toks = cached_blocks.saturating_mul(bs);
@@ -875,12 +877,13 @@ impl ContinuousScheduler {
             if m.l2_blocks > 0 {
                 return false;
             }
-            self.peek_matched_prefix_blocks(&m.hashes[..m.l1_blocks])
+            self.peek_matched_prefix_blocks(&m.hashes[..m.l1_blocks], prompt_len)
                 .saturating_mul(bs)
         } else {
             let res =
                 self.peek_resident_hashes(&req.prompt_tokens, &req.vision_images, req.lora_hash());
-            self.peek_matched_prefix_blocks(&res).saturating_mul(bs)
+            self.peek_matched_prefix_blocks(&res, prompt_len)
+                .saturating_mul(bs)
         };
         let remaining = prompt_len.saturating_sub(cached_toks);
         remaining >= plan.min_prompt_tokens

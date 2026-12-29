@@ -47,9 +47,10 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use r80_ops::{Comm, DeviceBuffer, DevicePtr, Event, PinnedBuf, Stream};
-use r80_plan::AccelerationProfile;
+use r80_plan::{AccelerationProfile, ModelConfig, ModelFamily};
 use r80_weights::WeightArena;
 
+use crate::LateLayers;
 use crate::blocks::{StageSender, StepDeviceStaging, UnifiedLmHead, WordTable};
 
 pub use pd_kv::{PdCompCacheView, PdStageKvView};
@@ -60,7 +61,22 @@ pub use types::{
 use engram_host::{EngramDmaRing, EngramTicket, SharedEngramHost};
 use layers::Halves;
 use profile::LayerProfiler;
-use types::{DeepseekV41Layer, DsparkDrafter};
+use types::{
+    DSPARK_RING_LEN, DSV41_SLIDING_WINDOW, DeepseekV41Layer, DsparkDrafter, dsv41_is_kv_source,
+};
+
+/// The layers after the last one that writes context for all later tokens. Their own state is a window, and the drafter
+/// reads the input of the last three as far back as its ring goes.
+pub fn late_layers(cfg: &ModelConfig) -> Option<LateLayers> {
+    let end = cfg.num_hidden_layers;
+    let last_source = (0..end).rev().find(|&layer| dsv41_is_kv_source(layer))?;
+    (cfg.family == ModelFamily::DeepseekV41 && end == 40).then_some(LateLayers {
+        first: last_source + 1,
+        end,
+        window: DSV41_SLIDING_WINDOW as usize,
+        kept: DSPARK_RING_LEN as usize,
+    })
+}
 
 /// Each Engram layer owns its input and outstanding transfer, even when
 /// a single pipeline stage spans both layers. Scratch tensors are reused.

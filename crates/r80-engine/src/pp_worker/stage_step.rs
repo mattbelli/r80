@@ -147,6 +147,7 @@ pub(super) fn execute_pp_rank_step(
     let is_verify = frame.mode == STEP_MODE_VERIFY6_DSPARK;
     let is_prefill_dspark = frame.mode == STEP_MODE_PREFILL_DSPARK;
     let is_prefill_dspark_ctx = frame.mode == STEP_MODE_PREFILL_DSPARK_CTX_ONLY;
+    let prompt_stop = step.prompt_stop.filter(|_| is_prefill_dspark_ctx);
     let verify_k = if is_verify {
         step.input.max_q_len.max(1) as usize
     } else {
@@ -199,7 +200,8 @@ pub(super) fn execute_pp_rank_step(
             }
             None => {
                 runner.prepare_step(sess, &step.input, stream)?;
-                if (is_prefill_dspark || is_prefill_dspark_ctx)
+                if prompt_stop.is_none()
+                    && (is_prefill_dspark || is_prefill_dspark_ctx)
                     && runner.is_last_stage()
                     && runner.has_dspark()
                 {
@@ -303,18 +305,13 @@ pub(super) fn execute_pp_rank_step(
             }
         }
         None => {
-            let logit_indices = if step.input.is_pure_decode || is_verify {
-                None
-            } else {
-                Some(step.input.logit_token_indices.as_slice())
-            };
-            let _ = runner.forward_prepared(
-                sess,
-                tp_comm,
-                step.input.forward_dims(),
-                logit_indices,
-                stream,
-            )?;
+            let all_rows = step.input.is_pure_decode || is_verify;
+            let logit_indices = (!all_rows).then_some(step.input.logit_token_indices.as_slice());
+            let dims = step.input.forward_dims();
+            match prompt_stop {
+                Some(stop) => runner.forward_prompt_until(sess, tp_comm, dims, stop, stream)?,
+                None => _ = runner.forward_prepared(sess, tp_comm, dims, logit_indices, stream)?,
+            }
             if is_verify {
                 runner.set_verify_save_c2(false);
                 runner.dspark_clear_aux_capture();

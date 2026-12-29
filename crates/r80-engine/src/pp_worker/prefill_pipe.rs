@@ -553,6 +553,7 @@ fn build_prefill_sub_step(
         top_logprobs,
         restore_state_copies,
         save_state_copies,
+        prompt_stop: None,
         penalty_history_seeds,
         all_greedy: sub_greedy,
         seeds: vec![step.seeds.get(s).copied().unwrap_or(0)],

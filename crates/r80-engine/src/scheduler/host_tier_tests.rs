@@ -3,15 +3,18 @@
 //
 // Each block and snapshot slot, on the cards and in RAM, holds the fingerprint of the text it was
 // computed from. The model moves them in the order the stage workers do, and every step checks
-// that whatever it builds on was computed from exactly the text in front of it.
+// that whatever it builds on was computed from exactly the text in front of it. For models with late layers
+// (`late_layers`) a snapshot also knows from which row on each of them is exact.
 
 use std::collections::HashMap;
 use std::time::Duration;
 
 use r80_kv::{HiCacheEvictOp, HostTierSize, LENT_BLOCKS, PagedKvPool, SparseCheckpointPolicy};
+use r80_models::LateLayers;
 use tokenizers::Tokenizer;
 use tokio::sync::mpsc;
 
+use super::late_layers::tests::{LateFrom, run_late_layers};
 use super::{ContinuousScheduler, PointToKeep, ScheduledStep, ScheduledWork};
 use crate::request::{CancellationToken, GenerateRequest, SamplingParams, TokenOutput};
 
@@ -22,7 +25,7 @@ const EMPTY: u64 = 0;
 /// The word that ends an answer.
 const END: i32 = 63;
 
-fn tokenizer() -> Tokenizer {
+pub(super) fn tokenizer() -> Tokenizer {
     let vocab: Vec<String> = (0..64u32).map(|i| format!("\"t{i}\":{i}")).collect();
     let json = format!(
         r#"{{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":null,"post_processor":null,"decoder":null,"model":{{"type":"WordLevel","vocab":{{{}}},"unk_token":"t0"}}}}"#,
@@ -31,10 +34,10 @@ fn tokenizer() -> Tokenizer {
     Tokenizer::from_bytes(json.as_bytes()).unwrap()
 }
 
-struct Dice(u64);
+pub(super) struct Dice(pub(super) u64);
 
 impl Dice {
-    fn roll(&mut self, sides: usize) -> usize {
+    pub(super) fn roll(&mut self, sides: usize) -> usize {
         self.0 = self
             .0
             .wrapping_mul(6_364_136_223_846_793_005)
@@ -42,7 +45,7 @@ impl Dice {
         ((self.0 >> 33) as usize) % sides
     }
 
-    fn text(&mut self, len: usize) -> Vec<i32> {
+    pub(super) fn text(&mut self, len: usize) -> Vec<i32> {
         (0..len).map(|_| 1 + self.roll(60) as i32).collect()
     }
 }
@@ -58,8 +61,16 @@ fn fingerprints(text: &[i32]) -> Vec<u64> {
     out
 }
 
+/// What a snapshot slot holds: the text it was computed from, and for each late layer the first row from which on its
+/// input was exact and it ran (0: all of them).
+#[derive(Clone, Copy, Default)]
+struct Snapshot {
+    print: u64,
+    late_from: LateFrom,
+}
+
 #[derive(Default, Debug)]
-struct Seen {
+pub(super) struct Seen {
     blocks_out: usize,
     /// Those of them that went to lent blocks.
     blocks_lent: usize,
@@ -71,28 +82,35 @@ struct Seen {
     answers_kept: usize,
     /// Blocks without room on the cards that steps read or wrote.
     visits_to_ram: usize,
+    /// Rows times late layers that prompt steps ran and left out.
+    pub(super) late_run: usize,
+    pub(super) late_dropped: usize,
+    /// Prompts that went on from a restart point whose late layers were not finished.
+    pub(super) unfinished_starts: usize,
 }
 
-struct Cards {
+pub(super) struct Cards {
+    pub(super) late: Option<LateLayers>,
     /// The blocks behind these have their rows in CPU RAM.
     on_card: usize,
     blocks: Vec<[u64; BLOCK]>,
-    snapshots: Vec<u64>,
+    snapshots: Vec<Snapshot>,
     ram_blocks: Vec<[u64; BLOCK]>,
-    ram_snapshots: Vec<u64>,
+    ram_snapshots: Vec<Snapshot>,
     /// Words confirmed ahead of their block: written when the block first appears in a step.
     staged: HashMap<u64, Vec<(usize, u64)>>,
-    seen: Seen,
+    pub(super) seen: Seen,
 }
 
 impl Cards {
     fn new(blocks: usize, size: HostTierSize) -> Self {
         Self {
+            late: None,
             on_card: blocks,
             blocks: vec![[EMPTY; BLOCK]; blocks],
-            snapshots: vec![EMPTY; ACTIVE_SLOTS + 1 + CARD_SNAPSHOTS],
+            snapshots: vec![Snapshot::default(); ACTIVE_SLOTS + 1 + CARD_SNAPSHOTS],
             ram_blocks: vec![[EMPTY; BLOCK]; size.blocks],
-            ram_snapshots: vec![EMPTY; size.snapshots],
+            ram_snapshots: vec![Snapshot::default(); size.snapshots],
             staged: HashMap::new(),
             seen: Seen::default(),
         }
@@ -138,8 +156,11 @@ impl Cards {
         }
         // The slot went on from there, but only with words of this sequence.
         let now = self.snapshots[point.slot as usize];
-        assert!(prints[point.end..].contains(&now));
-        self.snapshots[point.kept as usize] = prints[point.end];
+        assert!(prints[point.end..].contains(&now.print));
+        self.snapshots[point.kept as usize] = Snapshot {
+            print: prints[point.end],
+            ..now
+        };
         self.seen.answers_kept += 1;
     }
 
@@ -195,7 +216,10 @@ impl Cards {
             self.snapshots[to as usize] = self.snapshots[from as usize];
         }
         for &slot in &input.reset_state_slots {
-            self.snapshots[slot as usize] = fingerprints(&[])[0];
+            self.snapshots[slot as usize] = Snapshot {
+                print: fingerprints(&[])[0],
+                ..Snapshot::default()
+            };
         }
         for (row, meta) in step.seqs.iter().enumerate() {
             let first = input.query_start_loc[row] as usize;
@@ -216,7 +240,7 @@ impl Cards {
             let prints = fingerprints(&text);
             let slot = input.state_slots[row] as usize;
             assert_eq!(
-                self.snapshots[slot], prints[start],
+                self.snapshots[slot].print, prints[start],
                 "seq {} resumes at {start} from the wrong snapshot",
                 meta.seq_id
             );
@@ -242,7 +266,18 @@ impl Cards {
                     }
                 }
             }
-            self.snapshots[slot] = prints[end];
+            self.snapshots[slot].print = prints[end];
+            if let Some(late) = self.late {
+                let state = &mut self.snapshots[slot].late_from;
+                run_late_layers(
+                    late,
+                    state,
+                    &mut self.seen,
+                    start..end,
+                    step,
+                    meta.produces_output,
+                );
+            }
         }
         for &(from, to) in &step.save_gdn_copies {
             self.snapshots[to as usize] = self.snapshots[from as usize];
@@ -273,9 +308,9 @@ fn scheduler(card_blocks: usize, size: HostTierSize) -> ContinuousScheduler {
     scheduler
 }
 
-struct Lab {
+pub(super) struct Lab {
     scheduler: ContinuousScheduler,
-    cards: Cards,
+    pub(super) cards: Cards,
     tokenizer: Tokenizer,
     texts: HashMap<u64, Vec<i32>>,
     open: Vec<(u64, CancellationToken, mpsc::UnboundedReceiver<TokenOutput>)>,
@@ -293,7 +328,15 @@ impl Lab {
         lab
     }
 
-    fn new(card_blocks: usize, size: HostTierSize) -> Self {
+    /// The cards run a model with these late layers.
+    pub(super) fn with_late_layers(mut self, late: LateLayers) -> Self {
+        assert_eq!(late.end - late.first, LateFrom::default().len());
+        self.scheduler = self.scheduler.with_late_layers(Some(late));
+        self.cards.late = Some(late);
+        self
+    }
+
+    pub(super) fn new(card_blocks: usize, size: HostTierSize) -> Self {
         Self {
             scheduler: scheduler(card_blocks, size),
             cards: Cards::new(card_blocks, size),
@@ -316,7 +359,7 @@ impl Lab {
         self
     }
 
-    fn ask(&mut self, prompt: Vec<i32>, max_tokens: usize) -> u64 {
+    pub(super) fn ask(&mut self, prompt: Vec<i32>, max_tokens: usize) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
         let (tx, rx) = mpsc::unbounded_channel();
@@ -344,7 +387,7 @@ impl Lab {
     }
 
     /// Runs one step and returns how many tokens it read, or `None` when nothing is due.
-    fn step(&mut self, dice: &mut Dice) -> Option<usize> {
+    pub(super) fn step(&mut self, dice: &mut Dice) -> Option<usize> {
         let ScheduledWork::Standard(step) = self.scheduler.schedule_next()? else {
             panic!("no other kind of step is planned here");
         };
@@ -392,7 +435,7 @@ impl Lab {
         })
     }
 
-    fn finish(&mut self, dice: &mut Dice) -> usize {
+    pub(super) fn finish(&mut self, dice: &mut Dice) -> usize {
         let mut read = 0;
         for _ in 0..10_000 {
             match self.step(dice) {
@@ -405,7 +448,7 @@ impl Lab {
     }
 }
 
-const SIZE: HostTierSize = HostTierSize {
+pub(super) const SIZE: HostTierSize = HostTierSize {
     blocks: 2_000,
     block_bytes: 1_000,
     snapshots: 40,
@@ -601,21 +644,26 @@ fn a_conversation_larger_than_the_cards_comes_back_whole() {
 
 #[test]
 fn hundreds_of_branching_conversations_never_build_on_the_wrong_context() {
-    branching_conversations(false, 100);
+    branching_conversations(false, 100, None);
 }
 
 #[test]
 fn nor_do_they_when_the_ends_of_answers_are_kept() {
-    branching_conversations(true, 100);
+    branching_conversations(true, 100, None);
 }
 
 #[test]
 fn nor_do_they_when_some_blocks_have_no_room_on_the_cards() {
-    branching_conversations(true, 60);
+    branching_conversations(true, 60, None);
 }
 
 /// `on_card`: the percentage of the blocks that has room on the cards.
-fn branching_conversations(keep_answers: bool, on_card: usize) {
+pub(super) fn branching_conversations(
+    keep_answers: bool,
+    on_card: usize,
+    late: Option<LateLayers>,
+) -> Vec<Seen> {
+    let mut all = Vec::new();
     // Room in RAM for a fraction of what is read, so that it also has to forget.
     for (seed, card_blocks, size) in [
         (1, 200, SIZE),
@@ -655,6 +703,9 @@ fn branching_conversations(keep_answers: bool, on_card: usize) {
             (Lab::new(card_blocks, size), 60)
         };
         lab = lab.with_room_for(card_blocks * on_card / 100, true);
+        if let Some(late) = late {
+            lab = lab.with_late_layers(late);
+        }
         let system = dice.text(300);
         let mut histories: Vec<Vec<i32>> = vec![system];
         let (mut asked, mut cancelled) = (0usize, 0usize);
@@ -700,7 +751,8 @@ fn branching_conversations(keep_answers: bool, on_card: usize) {
         }
         assert!(lab.open.is_empty(), "seed {seed}: requests left over");
         lab.finish(&mut dice);
-        let seen = &lab.cards.seen;
+        all.push(lab.cards.seen);
+        let Some(seen) = all.last() else { continue };
         println!("seed {seed}: {seen:?}, {cancelled} cancelled");
         if size.snapshots == 1 {
             // Hardly anything can come back. What counts is that nothing went on from the wrong context.
@@ -718,4 +770,5 @@ fn branching_conversations(keep_answers: bool, on_card: usize) {
             "{seen:?}"
         );
     }
+    all
 }

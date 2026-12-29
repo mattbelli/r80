@@ -432,13 +432,14 @@ impl ContinuousScheduler {
         )
     }
 
-    pub(super) fn peek_matched_prefix_blocks(&self, resident: &[u64]) -> usize {
+    pub(super) fn peek_matched_prefix_blocks(&self, resident: &[u64], prompt_len: usize) -> usize {
         if resident.is_empty() {
             return 0;
         }
         if let Some(ref hc) = self.hybrid_cache {
             for m in (1..=resident.len()).rev() {
-                if hc.contains(resident[m - 1]) {
+                let hash = resident[m - 1];
+                if hc.contains(hash) && self.can_start_from(hash, prompt_len) {
                     return m;
                 }
             }
@@ -450,14 +451,19 @@ impl ContinuousScheduler {
 
     /// Blocks of a hybrid model's prompt that a snapshot lets it skip: those already on the cards,
     /// and those to be copied back from CPU RAM.
-    fn reusable_blocks(&self, m: &PrefixL2Match) -> (usize, usize) {
-        let on_cards = self.peek_matched_prefix_blocks(&m.hashes[..m.l1_blocks]);
-        match self.kv_pool.deepest_host_snapshot(m) {
+    fn reusable_blocks(&self, m: &PrefixL2Match, prompt_len: usize) -> (usize, usize) {
+        let on_cards = self.peek_matched_prefix_blocks(&m.hashes[..m.l1_blocks], prompt_len);
+        match self.deepest_host_snapshot(m, prompt_len) {
             // Only the snapshot has to come back.
             Some(blocks) if blocks <= m.l1_blocks => (on_cards.max(blocks), 0),
             Some(blocks) => (on_cards, blocks - m.l1_blocks),
             None => (on_cards, 0),
         }
+    }
+
+    fn deepest_host_snapshot(&self, m: &PrefixL2Match, prompt_len: usize) -> Option<usize> {
+        self.kv_pool
+            .deepest_host_snapshot(m, |hash| self.can_start_from(hash, prompt_len))
     }
 
     /// Returns `(l1_reusable, l2_reusable, total_kv_match)` for SGLang LPM sorting:
@@ -470,7 +476,7 @@ impl ContinuousScheduler {
             let m =
                 self.peek_resident_with_l2(&req.prompt_tokens, &req.vision_images, req.lora_hash());
             if self.hybrid_cache.is_some() {
-                let (l1_reuse, l2_reuse) = self.reusable_blocks(&m);
+                let (l1_reuse, l2_reuse) = self.reusable_blocks(&m, req.prompt_tokens.len());
                 return (l1_reuse, l2_reuse, m.total_blocks());
             }
             return (m.l1_blocks, m.l2_blocks, m.total_blocks());
@@ -478,7 +484,7 @@ impl ContinuousScheduler {
         if self.hybrid_cache.is_some() {
             let resident =
                 self.peek_resident_hashes(&req.prompt_tokens, &req.vision_images, req.lora_hash());
-            let reusable = self.peek_matched_prefix_blocks(&resident);
+            let reusable = self.peek_matched_prefix_blocks(&resident, req.prompt_tokens.len());
             (reusable, 0, resident.len())
         } else {
             let kv_blocks = self.match_req_prefix_blocks(
@@ -668,7 +674,7 @@ impl ContinuousScheduler {
             let (l1_matched, l2_matched) = if self.hybrid_cache.is_none() {
                 (m.l1_blocks, m.l2_blocks)
             } else {
-                match self.reusable_blocks(&m) {
+                match self.reusable_blocks(&m, req.prompt_tokens.len()) {
                     // Blocks from RAM continue the ones on the cards, so all of those are used.
                     (_, from_ram) if from_ram > 0 && self.kv_pool.has_host_tier() => {
                         (m.l1_blocks, from_ram)
@@ -695,7 +701,7 @@ impl ContinuousScheduler {
         }
         let resident =
             self.peek_resident_hashes(&req.prompt_tokens, &req.vision_images, req.lora_hash());
-        let matched_blocks = self.peek_matched_prefix_blocks(&resident);
+        let matched_blocks = self.peek_matched_prefix_blocks(&resident, req.prompt_tokens.len());
         let newly_pinned = self
             .kv_pool
             .count_unpinned_prefix_blocks(&resident[..matched_blocks]);
@@ -809,10 +815,12 @@ impl ContinuousScheduler {
             // A snapshot in RAM is worth its copy only when it saves more than the best one on the
             // cards.
             let snapshots_apart = self.kv_pool.has_host_tier();
-            let on_cards = self.peek_matched_prefix_blocks(&l2_peek.hashes[..l2_peek.l1_blocks]);
+            let on_cards = self.peek_matched_prefix_blocks(
+                &l2_peek.hashes[..l2_peek.l1_blocks],
+                prompt_tokens.len(),
+            );
             let l2_gdn_hit = self
-                .kv_pool
-                .deepest_host_snapshot(&l2_peek)
+                .deepest_host_snapshot(&l2_peek, prompt_tokens.len())
                 .filter(|&blocks| blocks > on_cards)
                 .map(|blocks| (blocks, l2_peek.hashes[blocks - 1]));
             let mut l2_attempted = false;
@@ -896,6 +904,7 @@ impl ContinuousScheduler {
             } else {
                 &l2_peek.hashes[..l2_peek.l1_blocks]
             };
+            let resident = self.startable(resident, prompt_tokens.len());
             let hit = self.hybrid_cache.as_mut().and_then(|hc| {
                 hc.lookup_longest_prefix_mut(&self.kv_pool, resident)
                     .and_then(|(matched_blocks, entry)| match entry.state {
@@ -931,7 +940,8 @@ impl ContinuousScheduler {
                     });
                 }
                 self.kv_pool.free_sequence(seq_id);
-                let partial_slice = &resident[..m.cached_blocks];
+                let partial_slice =
+                    self.startable(&resident[..m.cached_blocks], prompt_tokens.len());
                 if m.cached_blocks > 0
                     && let Some((shorter_blocks, shorter_slot, shorter_hash)) =
                         self.hybrid_cache.as_mut().and_then(|hc| {
@@ -1077,12 +1087,12 @@ impl ContinuousScheduler {
         left: usize,
         remaining_budget: usize,
     ) -> usize {
-        let mut chunk = left.min(remaining_budget);
+        let seq = &self.running[seq_idx];
+        let mut chunk = self.fill_last_chunk(seq, left.min(remaining_budget));
         let Some(ref hc) = self.hybrid_cache else {
             return chunk;
         };
         let bs = self.kv_pool.block_size();
-        let seq = &self.running[seq_idx];
         let start = seq.prompt_processed;
         let planned_end = start + chunk;
 
@@ -1136,6 +1146,12 @@ impl ContinuousScheduler {
         } else {
             CheckpointTier::Endpoint
         };
+        let exact_from = self.running[seq_idx].late_exact_from;
+        let unfinished = exact_from > end_len;
+        if unfinished && tier != CheckpointTier::Periodic {
+            // Conversations part here, and that came up when the chunks before had already stopped early.
+            return;
+        }
         let seq_id = self.running[seq_idx].req.id;
         let src_gdn_slot = self.running[seq_idx].gdn_slot;
         let Some(boundary_hash) = last_block_hash_for_prefix(
@@ -1163,6 +1179,9 @@ impl ContinuousScheduler {
         };
         self.sync_state_unit_evictions(true);
         if let Some(dst_prefix_slot) = allocated {
+            if unfinished {
+                self.note_unfinished(boundary_hash, exact_from);
+            }
             save_gdn_copies.push((src_gdn_slot, dst_prefix_slot));
             pending_gdn_saves.push((seq_id, end_len, dst_prefix_slot, boundary_hash, tier));
         }

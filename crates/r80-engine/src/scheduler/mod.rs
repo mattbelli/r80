@@ -9,6 +9,7 @@ mod commit;
 mod detokenizer;
 mod kept_points;
 mod lane;
+mod late_layers;
 mod loop_guard;
 mod pd_handoff;
 mod policy;
@@ -105,6 +106,8 @@ pub(super) struct ActiveSequence {
     /// Subset of `checkpoint_targets` that are shared-prefix fork boundaries (`is_fork = true`).
     pub(super) split_checkpoints: Vec<usize>,
     pub(super) prompt_processed: usize,
+    /// First boundary at which the late layers are exact (see `late_layers`), 0 when they always were.
+    pub(super) late_exact_from: usize,
     pub(super) initial_uncached_tokens: usize,
     pub(super) admitted_at: Instant,
     /// Timestamp of the most recent emitted output token for per-sequence Decode ITL measurement.
@@ -165,6 +168,8 @@ pub struct ScheduledStep {
     /// Optional `(mtp_slot, cached_prefix_tokens)` seeds for model-free N-gram lookup drafters
     /// when a sequence begins prefill after a prefix-cache hit (`positions[0] > 0`).
     pub ngram_prefix_seeds: Vec<(i32, Vec<i32>)>,
+    /// The layer before which this prompt step can stop, because nothing reads the layers behind it.
+    pub prompt_stop: Option<usize>,
 }
 
 pub(super) fn adapter_ids(seqs: &[ScheduledSeqMeta]) -> Vec<i32> {
@@ -271,6 +276,7 @@ pub struct ContinuousScheduler {
     pub(super) waiting: VecDeque<WaitingRequest>,
     pub(super) running: Vec<ActiveSequence>,
     lane: lane::LaneState,
+    late: late_layers::LateState,
     pub(super) detok_states: HashMap<u64, SeqDetokState>,
     pub(super) prefix_cache_hit_tokens: u64,
     pub(super) prefix_cache_total_prompt_tokens: u64,
@@ -342,6 +348,7 @@ impl ContinuousScheduler {
             waiting: VecDeque::new(),
             running: Vec::new(),
             lane: lane::LaneState::default(),
+            late: late_layers::LateState::default(),
             detok_states: HashMap::new(),
             prefix_cache_hit_tokens: 0,
             prefix_cache_total_prompt_tokens: 0,
@@ -823,7 +830,7 @@ impl ContinuousScheduler {
             w.req.lora_hash(),
         );
         if resident.len() >= replay_blocks
-            && self.peek_matched_prefix_blocks(&resident) >= replay_blocks
+            && self.peek_matched_prefix_blocks(&resident, prompt_len) >= replay_blocks
         {
             return false;
         }
@@ -1156,6 +1163,7 @@ impl ContinuousScheduler {
                 periodic_checkpoints: plan.periodic_checkpoints,
                 split_checkpoints: plan.split_checkpoints,
                 prompt_processed: plan.cached_tokens,
+                late_exact_from: self.late_exact_from(restored_prefix_hash),
                 initial_uncached_tokens,
                 admitted_at: entry.enqueued_at,
                 last_token_at: None,

@@ -190,6 +190,9 @@ pub(crate) struct PpStepWire {
     pub top_logprobs: Vec<usize>,
     pub restore_state_copies: Vec<(i32, i32)>,
     pub save_state_copies: Vec<(i32, i32)>,
+    /// The layer before which this prompt chunk stops (`r80_models::LateLayers`). Only for steps that stay in this
+    /// process: a frame for another node does not carry it.
+    pub prompt_stop: Option<usize>,
     pub penalty_history_seeds: Vec<(i32, Vec<(i32, i32)>)>,
     pub all_greedy: bool,
     pub seeds: Vec<u64>,
@@ -574,6 +577,7 @@ impl PpWireFrame {
                     top_logprobs: ext.top_logprobs,
                     restore_state_copies: ext.restore_state_copies,
                     save_state_copies: ext.save_state_copies,
+                    prompt_stop: None,
                     penalty_history_seeds: ext.penalty_history_seeds,
                     all_greedy,
                     seeds,

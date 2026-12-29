@@ -351,6 +351,7 @@ pub(super) fn pp_coordinator_loop(
             top_logprobs,
             restore_state_copies: scheduled.restore_gdn_copies.clone(),
             save_state_copies: scheduled.save_gdn_copies.clone(),
+            prompt_stop: scheduled.prompt_stop,
             penalty_history_seeds,
             all_greedy,
             seeds,

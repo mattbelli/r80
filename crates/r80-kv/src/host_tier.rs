@@ -101,21 +101,28 @@ impl PagedKvPool {
         self.host_snapshots.is_some()
     }
 
-    /// Length in blocks of the longest prefix of `resident` that ends at a snapshot in CPU RAM.
-    pub fn deepest_host_snapshot(&self, resident: &PrefixL2Match) -> Option<usize> {
+    /// Length in blocks of the longest prefix of `resident` that ends at a snapshot in CPU RAM that is `usable`, by
+    /// the hash of its last block.
+    pub fn deepest_host_snapshot(
+        &self,
+        resident: &PrefixL2Match,
+        usable: impl Fn(u64) -> bool,
+    ) -> Option<usize> {
         let total = resident.total_blocks();
         if let Some(ref snapshots) = self.host_snapshots {
             if snapshots.is_empty() {
                 return None;
             }
-            return (1..=total)
-                .rev()
-                .find(|&blocks| snapshots.contains(resident.hashes[blocks - 1]));
+            return (1..=total).rev().find(|&blocks| {
+                let hash = resident.hashes[blocks - 1];
+                snapshots.contains(hash) && usable(hash)
+            });
         }
         let l2 = self.hicache.as_ref()?;
-        (resident.l1_blocks + 1..=total)
-            .rev()
-            .find(|&blocks| l2.has_gdn_snapshot(resident.hashes[blocks - 1]))
+        (resident.l1_blocks + 1..=total).rev().find(|&blocks| {
+            let hash = resident.hashes[blocks - 1];
+            l2.has_gdn_snapshot(hash) && usable(hash)
+        })
     }
 
     /// Protects a snapshot in RAM from being the next to make room.

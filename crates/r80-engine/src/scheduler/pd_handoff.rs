@@ -490,6 +490,7 @@ impl ContinuousScheduler {
             periodic_checkpoints: Vec::new(),
             split_checkpoints: Vec::new(),
             prompt_processed: prompt_len,
+            late_exact_from: 0,
             initial_uncached_tokens: prompt_len.saturating_sub(reserved.cached_tokens),
             admitted_at: now,
             last_token_at: Some(now),
