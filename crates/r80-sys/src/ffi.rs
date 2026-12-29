@@ -9161,6 +9161,22 @@ unsafe extern "C" {
         noise_token_id: i32,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_spec_draft_certainty(
+        hidden_fp32: *const f32,
+        pre_fp32: *const f32,
+        markov_embed_fp16: *const c_void,
+        weight_fp32: *const f32,
+        input_tokens: *const i32,
+        draft_tokens: *const i32,
+        out_certainty: *mut f32,
+        num_seqs: i32,
+        rows_per_seq: i32,
+        steps: i32,
+        hidden_size: i32,
+        rank_dim: i32,
+        full_vocab: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_apply_penalties_and_mask_fp16(
         desc: *const OnecatPenaltyMaskDesc,
         stream: OnecatStream,

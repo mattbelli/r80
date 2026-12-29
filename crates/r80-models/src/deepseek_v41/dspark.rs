@@ -20,10 +20,10 @@ use crate::blocks::{DraftHandoff, DraftTicket, DraftedWords, Drafts, VerifiedWor
 
 use super::DeepseekV41Rank;
 use super::types::{
-    DSPARK_AUX_MAX_TOKS, DSPARK_BLOCK_SIZE, DSPARK_MAX_DRAFT_BATCH, DSPARK_META_OFF_ANCHORS,
-    DSPARK_META_OFF_MARKOV_PREV, DSPARK_META_OFF_POSITIONS, DSPARK_META_OFF_SLOTS,
-    DSPARK_META_OFF_TOKENS, DSPARK_NOISE_TOKEN_ID, DSPARK_NUM_EXPERTS, DSPARK_RING_LEN,
-    DSPARK_TOP_K, DSPARK_VERIFY_K, DSV41_RMS_EPS, linear_forward_fast,
+    DSPARK_AUX_MAX_TOKS, DSPARK_BLOCK_SIZE, DSPARK_MARKOV_RANK, DSPARK_MAX_DRAFT_BATCH,
+    DSPARK_META_OFF_ANCHORS, DSPARK_META_OFF_MARKOV_PREV, DSPARK_META_OFF_POSITIONS,
+    DSPARK_META_OFF_SLOTS, DSPARK_META_OFF_TOKENS, DSPARK_NOISE_TOKEN_ID, DSPARK_NUM_EXPERTS,
+    DSPARK_RING_LEN, DSPARK_TOP_K, DSPARK_VERIFY_K, DSV41_RMS_EPS, linear_forward_fast,
 };
 
 pub(super) const fn dspark_trimmed_graph_key(batch_size: usize, draft_steps: usize) -> usize {
@@ -462,6 +462,28 @@ impl DeepseekV41Rank {
                 )?;
             }
         }
+        // Only rank 0 hands the drafts on. The hidden state is the same on all ranks, and still the one
+        // behind the last layer: neither the head nor the Markov steps touch it.
+        if let Some(weight) = dspark.confidence_head.filter(|_| self.rank == 0) {
+            ops_spec::spec_draft_certainty(
+                &ops_spec::SpecDraftCertaintyArgs {
+                    hidden: DevicePtr::from_buf(&self.d_hidden_fp32),
+                    pre: DevicePtr::from_buf(&self.d_pre_a),
+                    markov_embed: dspark.markov_embed,
+                    weight,
+                    input_tokens: dspark.draft_tokens_ptr(),
+                    draft_tokens: DevicePtr::from_buf(&dspark.d_draft_out),
+                    out: DeviceMutPtr::from_buf(&dspark.d_certainty),
+                    num_seqs: b,
+                    rows_per_seq: DSPARK_BLOCK_SIZE as i32,
+                    steps: steps_i32,
+                    hidden_size: self.hidden_size,
+                    rank_dim: DSPARK_MARKOV_RANK,
+                    full_vocab: self.vocab_size,
+                },
+                stream,
+            )?;
+        }
         Ok(())
     }
 
@@ -557,7 +579,7 @@ impl DeepseekV41Rank {
             .map(|h| {
                 let drafted = DraftedWords {
                     words: &dspark.d_draft_out,
-                    certainty: None,
+                    certainty: dspark.confidence_head.map(|_| &dspark.d_certainty),
                 };
                 h.enqueue(
                     sess,

@@ -4,12 +4,12 @@
 use std::path::Path;
 use std::sync::Barrier;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use r80_ops::mem as ops_mem;
 use r80_ops::moe as ops_moe;
 use r80_ops::spec as ops_spec;
 use r80_ops::{
-    Comm, DeviceMutPtr, DevicePtr, OnecatMoeMxfp4PrepackDesc, OnecatQuantLayout,
+    Comm, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatMoeMxfp4PrepackDesc, OnecatQuantLayout,
     OnecatSpecMarkovDesc, OnecatStream, PinnedBuf, Session,
 };
 use r80_plan::{AccelDecision, SpecAccelPolicy};
@@ -23,11 +23,11 @@ use super::DeepseekV41Rank;
 use super::fitq::{ExpertWeights, Mxfp4ExpertWeights};
 use super::types::{
     DSPARK_AUX_MAX_TOKS, DSPARK_BLOCK_SIZE, DSPARK_CTX_GRAPH_KEY_BASE, DSPARK_CTX_TOKEN_BUCKETS,
-    DSPARK_MAX_DRAFT_BATCH, DSPARK_META_I32_LEN, DSPARK_META_MAX_DT, DSPARK_META_OFF_ANCHORS,
-    DSPARK_META_OFF_MARKOV_PREV, DSPARK_META_OFF_POSITIONS, DSPARK_META_OFF_SLOTS,
-    DSPARK_META_OFF_TOKENS, DSPARK_NOISE_TOKEN_ID, DSPARK_NUM_EXPERTS, DSPARK_NUM_LAYERS,
-    DSPARK_RING_LEN, DSPARK_TOP_K, DSPARK_VERIFY_K, DSV41_SLIDING_WINDOW, DsparkDrafter,
-    DsparkLayer, MhcWeights, MoeWeights, prepack_fp8_in_place,
+    DSPARK_MARKOV_RANK, DSPARK_MAX_DRAFT_BATCH, DSPARK_META_I32_LEN, DSPARK_META_MAX_DT,
+    DSPARK_META_OFF_ANCHORS, DSPARK_META_OFF_MARKOV_PREV, DSPARK_META_OFF_POSITIONS,
+    DSPARK_META_OFF_SLOTS, DSPARK_META_OFF_TOKENS, DSPARK_NOISE_TOKEN_ID, DSPARK_NUM_EXPERTS,
+    DSPARK_NUM_LAYERS, DSPARK_RING_LEN, DSPARK_TOP_K, DSPARK_VERIFY_K, DSV41_SLIDING_WINDOW,
+    DsparkDrafter, DsparkLayer, MhcWeights, MoeWeights, prepack_fp8_in_place,
 };
 
 impl DeepseekV41Rank {
@@ -175,6 +175,13 @@ impl DeepseekV41Rank {
         self.dspark.is_some()
     }
 
+    /// Whether drafts come with how sure the drafter is of them.
+    #[inline]
+    pub fn says_certainty(&self) -> bool {
+        let dspark = self.dspark.as_ref();
+        dspark.is_some_and(|dspark| dspark.confidence_head.is_some())
+    }
+
     #[inline]
     pub fn max_batch_cap(&self) -> usize {
         self.step_io.max_batch
@@ -231,6 +238,20 @@ impl DeepseekV41Rank {
         let final_norm = DevicePtr::from_raw(arena.get("norm.weight")?.1);
         let markov_embed = DevicePtr::from_raw(arena.get("markov_embed.weight")?.1);
         let markov_head_bf16 = DevicePtr::from_raw(arena.get("markov_head.weight")?.1);
+        let confidence_head = match arena.get_opt("confidence_head.weight") {
+            Some((meta, weight)) => {
+                let numbers = i64::from(self.hidden_size + DSPARK_MARKOV_RANK);
+                ensure!(
+                    meta.dtype == OnecatDtype::ONECAT_DTYPE_FP32
+                        && meta.shape.iter().product::<i64>() == numbers,
+                    "the drafter's confidence head is {:?} {:?}, not {numbers} FP32 numbers",
+                    meta.dtype,
+                    meta.shape
+                );
+                Some(DevicePtr::from_raw(weight))
+            }
+            None => None,
+        };
         let can_qpn8_wo_a = self.local_o_groups <= 1 || (self.o_lora_rank % 32) == 0;
 
         let mut layers = Vec::with_capacity(DSPARK_NUM_LAYERS);
@@ -398,6 +419,7 @@ impl DeepseekV41Rank {
         let d_markov_gather_pair = sess.alloc_zeroed(self.tp_size * max_db * 2 * 4, stream)?;
         let d_markov_state_ws = sess.alloc_zeroed(16 * 1024, stream)?;
         let d_draft_out = sess.alloc_zeroed(max_dt * 4, stream)?;
+        let d_certainty = sess.alloc_zeroed(max_dt * 4, stream)?;
         let draft_runner = BucketedGraphRunner::new(
             sess,
             0,
@@ -447,6 +469,7 @@ impl DeepseekV41Rank {
             ring_mb = (ring_bytes * DSPARK_NUM_LAYERS) / (1024 * 1024),
             dspark_qpn8_count,
             p2p_ll_top1x,
+            says_certainty = confidence_head.is_some(),
             "loaded DSpark5 speculative drafter on Stage 3 (QPN + QPN8 prepacked)"
         );
 
@@ -458,6 +481,7 @@ impl DeepseekV41Rank {
             final_norm,
             markov_embed,
             markov_head_bf16,
+            confidence_head,
             layers,
             ctx_rings,
             d_aux_cat,
@@ -470,6 +494,7 @@ impl DeepseekV41Rank {
             d_markov_gather_pair,
             d_markov_state_ws,
             d_draft_out,
+            d_certainty,
             gpu_draws: GpuDraws::new(sess, super::draws::DRAFT_SHARPNESS, self.tp_size, stream)?,
             h_aux_src_idx: PinnedBuf::filled(DSPARK_AUX_MAX_TOKS, 0)?,
             h_ctx_slots: PinnedBuf::filled(DSPARK_AUX_MAX_TOKS, -1)?,

@@ -152,6 +152,8 @@ pub(super) const DSPARK_RING_LEN: i32 = 256;
 pub(super) const DSPARK_NUM_LAYERS: usize = 3;
 pub(super) const DSPARK_NUM_EXPERTS: i32 = 128;
 pub(super) const DSPARK_TOP_K: i32 = 3;
+/// Numbers per word of the Markov embedding.
+pub(super) const DSPARK_MARKOV_RANK: i32 = 256;
 pub(super) const DSPARK_AUX_MAX_TOKS: usize = 512;
 pub(super) const DSPARK_MAX_DRAFT_BATCH: usize = 16;
 pub(super) const DSPARK_CTX_GRAPH_KEY_BASE: u64 = 1_000;
@@ -458,6 +460,8 @@ pub(super) struct DsparkDrafter {
     pub(super) final_norm: DevicePtr,
     pub(super) markov_embed: DevicePtr,
     pub(super) markov_head_bf16: DevicePtr,
+    /// Says how sure the drafter is of its words, `[hidden + 256]` FP32. Older packs lack it.
+    pub(super) confidence_head: Option<DevicePtr>,
     pub(super) layers: Vec<DsparkLayer>,
     pub(super) ctx_rings: Vec<DeviceBuffer>, // [3] each [total_state_slots, 256, 512] FP16
     pub(super) d_aux_cat: DeviceBuffer,      // [DSPARK_AUX_MAX_TOKS, 3 * 5120] FP16
@@ -471,6 +475,7 @@ pub(super) struct DsparkDrafter {
     pub(super) d_markov_gather_pair: DeviceBuffer, // [tp_size, DSPARK_MAX_DRAFT_BATCH, 2] FP32
     pub(super) d_markov_state_ws: DeviceBuffer, // Persistent 80-CTA Markov ctrl + workspace (16 KiB)
     pub(super) d_draft_out: DeviceBuffer,       // [DSPARK_MAX_DRAFT_BATCH * 5] i32
+    pub(super) d_certainty: DeviceBuffer,       // [DSPARK_MAX_DRAFT_BATCH * 5] FP32
     pub(super) gpu_draws: GpuDraws,
     pub(super) h_aux_src_idx: PinnedBuf<i32>,
     pub(super) h_ctx_slots: PinnedBuf<i32>,

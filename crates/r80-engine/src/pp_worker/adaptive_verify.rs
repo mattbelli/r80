@@ -56,6 +56,23 @@ pub(super) fn resolve_verify_k(total_batch: usize, widest: usize, spec_dynamic: 
     resolve_draft_width(total_batch, widest, spec_dynamic) + 1
 }
 
+/// How many words per sequence to draft behind a round that checked `verify_k` of each of `sequences`.
+/// If the drafter `says_certainty`, rounds are cut by it. Such a cut is about the drafts of that round
+/// only: no later round can check more words than were drafted, so the drafter keeps to the usual width.
+pub(super) fn drafts_behind(
+    verify_k: usize,
+    sequences: usize,
+    widest: usize,
+    says_certainty: bool,
+) -> usize {
+    let checked = verify_k.saturating_sub(1).max(1);
+    if says_certainty {
+        checked.max(resolve_draft_width(sequences, widest, true))
+    } else {
+        checked
+    }
+}
+
 /// Returns all `(verify_batch, verify_k)` CUDA Graph shapes to capture across PP stages, widest
 /// first, for a model that checks up to `rows` words per sequence. Covers `C=1..64` with
 /// micro-batch sizes `1, 2, 4, 8, 16` for both Track A Fixed-K (`verify_k = rows`) and Track B 2D
@@ -343,6 +360,21 @@ mod tests {
 
     const BLOCK: usize = 16;
     const CAP: usize = 8;
+
+    /// Without certainty the drafter follows the round before it. With it, a cut round of 3 rows still brings all the
+    /// drafts that the next one may check.
+    #[test]
+    fn a_cut_round_does_not_shorten_the_drafts_of_the_next_one() {
+        for verify_k in 3..=6 {
+            assert_eq!(drafts_behind(verify_k, 1, 5, false), verify_k - 1);
+            assert_eq!(drafts_behind(verify_k, 1, 5, true), 5);
+            assert_eq!(drafts_behind(verify_k, 4, 5, true), (verify_k - 1).max(4));
+        }
+        for sequences in 1..=DSPARK_MAX_CONCURRENCY {
+            let width = resolve_draft_width(sequences, 5, true);
+            assert_eq!(drafts_behind(3, sequences, 5, true), width.max(2));
+        }
+    }
 
     /// The blocks of a round of `rows` words from position `first` on. Staging blocks start at 1000.
     fn row(

@@ -46,7 +46,9 @@ fn log_pp_prof(
     }
 }
 
-use super::adaptive_verify::{engram_pre_graph_key, resolve_step_graph_and_xfer, verify_graph_key};
+use super::adaptive_verify::{
+    drafts_behind, engram_pre_graph_key, resolve_step_graph_and_xfer, verify_graph_key,
+};
 use super::ib_ring::PpIbRecvShared;
 use super::round_clock::{EVERY, profiling};
 use super::stage_ahead::{Commands, all_held};
@@ -451,7 +453,12 @@ pub(super) fn execute_pp_rank_step(
                     return Ok(StageRankReply::Ready(all_held(rank, words?)));
                 }
             }
-            let draft_steps = verify_k.saturating_sub(1).max(1);
+            let draft_steps = drafts_behind(
+                verify_k,
+                b,
+                runner.verify_rows() - 1,
+                runner.says_certainty(),
+            );
             let ticket = runner.dspark_enqueue_draft_5_gpu_greedy(
                 sess,
                 tp_comm,
@@ -541,7 +548,12 @@ pub(super) fn execute_pp_rank_step(
                     runner.dspark_commit_context_kv(sess, &ctx_slots, &ctx_pos, stream)?;
                 }
             }
-            let draft_steps = verify_k.saturating_sub(1).max(1);
+            let draft_steps = drafts_behind(
+                verify_k,
+                b,
+                runner.verify_rows() - 1,
+                runner.says_certainty(),
+            );
             let ticket = runner.dspark_enqueue_draft_5(
                 sess,
                 tp_comm,

@@ -291,6 +291,12 @@ fn synthetic_dsv41_stage_and_dspark5_pack_tp2_pp2() {
             vec![8, 16],
             bf16(&vec![0.25; 128]),
         ),
+        (
+            "mtp.0.confidence_head.proj.weight".into(),
+            "BF16",
+            vec![1, 48],
+            bf16(&[-0.375; 48]),
+        ),
     ];
     push_layer(&mut d_items, "mtp.0");
     write_st(&dsdir.join("model.safetensors"), &d_items);
@@ -340,6 +346,15 @@ fn synthetic_dsv41_stage_and_dspark5_pack_tp2_pp2() {
         ds_f0.tensor("markov_head.weight").unwrap().shape,
         vec![4, 16]
     );
+    // Every rank knows the confidence head. Its numbers are in the file of rank 0, which hands them on.
+    let head = [-0.375f32; 48].map(f32::to_le_bytes).concat();
+    for (rank, numbers) in [(0, Some(&head[..])), (1, None)] {
+        let pack = OnecwFile::open(&tmp.0.join(format!("dsv41_dspark/rank{rank}.1cw"))).unwrap();
+        let meta = pack.tensor("confidence_head.weight").unwrap();
+        assert_eq!((meta.dtype.as_str(), &meta.shape), ("fp32", &vec![1, 48]));
+        let bytes = pack.read_tensor_bytes("confidence_head.weight").unwrap();
+        assert_eq!(bytes.as_deref(), numbers);
+    }
 }
 
 /// The experts of a layer in FITQ 2.0, two of width 256 for a hidden size of 128. Every matrix has a code of its own.

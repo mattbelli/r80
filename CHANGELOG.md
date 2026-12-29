@@ -11,6 +11,8 @@ All notable changes to **r80** (Pure-Rust 2024 + AOT Ampere `sm_80` & Volta `sm_
 - **Unified FITQ 2.0 Packer (`pack_fitq2_experts.rs`)**: Shared FITQ 2.0 expert packing with `released/` validation and deterministic cache keys.
 - **Host CPU-RAM Word Table (`HostWordTable`)**: `word_table.1cw` host-RAM embedding offload for DeepSeek-V4.1 and DSpark5.
 - **8-Bit FP8 Dense Tiles & 8-Bit TP Sums (ABI `20310`)**: Load-time 8-bit FP8 dense tile kernels and 8-bit inter-GPU PCIe chain all-reduce (`sm80_sum8.cu`).
+- **Draft certainty for DeepSeek-V4.1**: `r80 pack` keeps the drafter's `confidence_head`, and each round checks only as many drafted tokens as are likely to hold (new kernel `onecat_spec_draft_certainty`, `sm_80` and `sm_70`). +2.2 / +4.4 / +1.1 % writing speed for 1 / 2 / 4 users. Drafters packed without the head work as before.
+- **Time limit for waits between cards**: a card that is gone ends in an error after a minute instead of a hang.
 
 ### Fixed
 - **DeepSeek-V4.1 packs for 3 cards (`TP=3`)**: `r80 pack` left out `indexer.wq_b` and `indexer.weights_proj` of layers 24, 28, 32 and 36, which have no index keys of their own. Layers 24–39 then attended to the entries that layer 20 had picked, and names could come out wrong at temperature 0 (`/home/m…` → `/home/mr…`). The packer writes them now, and the loader refuses a pack without them: pack the model again. Packs for 1, 2, 4 and 8 cards are not affected.

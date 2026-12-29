@@ -348,6 +348,51 @@ pub fn spec_greedy_pack_draft_meta(
     Ok(())
 }
 
+/// What the confidence head of DSpark reads and writes, for `steps` drafts of each of `num_seqs`.
+#[derive(Debug, Copy, Clone)]
+pub struct SpecDraftCertaintyArgs {
+    /// `[num_seqs, rows_per_seq, 4, hidden_size]` FP32 behind the last draft layer.
+    pub hidden: DevicePtr,
+    /// `[num_seqs, rows_per_seq, 4]` FP32, the share of each of the four copies.
+    pub pre: DevicePtr,
+    pub markov_embed: DevicePtr,
+    /// `[hidden_size + rank_dim]` FP32.
+    pub weight: DevicePtr,
+    /// `[num_seqs, rows_per_seq]` with the anchor in front.
+    pub input_tokens: DevicePtr,
+    pub draft_tokens: DevicePtr,
+    pub out: DeviceMutPtr,
+    pub num_seqs: i32,
+    pub rows_per_seq: i32,
+    pub steps: i32,
+    pub hidden_size: i32,
+    pub rank_dim: i32,
+    pub full_vocab: i32,
+}
+
+#[inline]
+pub fn spec_draft_certainty(args: &SpecDraftCertaintyArgs, stream: OnecatStream) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_spec_draft_certainty(
+            args.hidden.as_typed_ptr::<f32>(),
+            args.pre.as_typed_ptr::<f32>(),
+            args.markov_embed.as_ptr(),
+            args.weight.as_typed_ptr::<f32>(),
+            args.input_tokens.as_typed_ptr::<i32>(),
+            args.draft_tokens.as_typed_ptr::<i32>(),
+            args.out.as_typed_mut_ptr::<f32>(),
+            args.num_seqs,
+            args.rows_per_seq,
+            args.steps,
+            args.hidden_size,
+            args.rank_dim,
+            args.full_vocab,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
 // ============================================================================
 // GPU-Fused Penalties, Bitmask, Sparse Top-K & Speculative Rejection Sampling
 // ============================================================================

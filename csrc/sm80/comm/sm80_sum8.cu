@@ -63,9 +63,8 @@ __device__ __forceinline__ Packed receive(const uint4* tile, int lane) {
   Packed p;
   p.codes = ll_ar_poll_peer<false>(tile + lane);
   const uint8_t* scale = reinterpret_cast<const uint8_t*>(tile + 32) + lane;
-  do {
-    p.scale = ld_volatile_u8(scale);
-  } while (p.scale == 0xFFu);
+  p.scale = ld_volatile_u8(scale);
+  for (PeerWait wait; p.scale == 0xFFu; wait.turn()) p.scale = ld_volatile_u8(scale);
   return p;
 }
 

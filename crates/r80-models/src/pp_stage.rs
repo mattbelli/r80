@@ -135,6 +135,16 @@ impl PpStageRunner {
         }
     }
 
+    /// Whether drafts come with how sure the drafter is of them, so that rounds can be cut by it.
+    #[inline]
+    pub fn says_certainty(&self) -> bool {
+        match self {
+            Self::DeepseekV41(r) => r.says_certainty(),
+            Self::Mistral5(_) => false,
+            Self::GlmLoop(r) => r.has_drafter(),
+        }
+    }
+
     #[inline]
     pub fn has_stage_engram(&self) -> bool {
         match self {

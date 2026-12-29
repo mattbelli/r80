@@ -18,8 +18,7 @@ __global__ __launch_bounds__(32, 1) void ce_meet_kernel(uint32_t* peer_flag, con
                                                         uint32_t epoch) {
   if (threadIdx.x == 0) {
     st_release_sys_u32(peer_flag, epoch);
-    while (static_cast<int32_t>(ld_acquire_sys_u32(my_flag) - epoch) < 0) {
-    }
+    for (PeerWait wait; static_cast<int32_t>(ld_acquire_sys_u32(my_flag) - epoch) < 0;) wait.turn();
   }
 }
 

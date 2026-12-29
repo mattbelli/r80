@@ -150,6 +150,7 @@ onecat_add_test_if_exists(test_mla_sparse "tests/test_mla_sparse")
 onecat_add_test_if_exists(test_row_tiers "tests/test_row_tiers")
 onecat_add_test_if_exists(test_fp8_tiles "tests/test_fp8_tiles")
 onecat_add_test_if_exists(test_index_score_q8 "tests/test_index_score_q8")
+onecat_add_test_if_exists(test_draft_certainty "tests/test_draft_certainty")
 onecat_add_test_if_exists(test_spec_ring_layout "tests/test_spec_ring_layout")
 
 # ---- Build-Time Hygiene & SM70 Silicon Audit Target ----

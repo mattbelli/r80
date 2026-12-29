@@ -186,7 +186,7 @@ static __device__ __forceinline__ void host_shm_sys_barrier(
       if (p != self) {
         const uint32_t* p_flag =
             my_flags + static_cast<size_t>(p) * kHostShmFlagStrideU32;
-        while (static_cast<int32_t>(ld_acquire_sys_u32(p_flag) - gen) < 0) {
+        for (PeerWait wait; static_cast<int32_t>(ld_acquire_sys_u32(p_flag) - gen) < 0; wait.turn()) {
           sm80_nanosleep32();
         }
       }

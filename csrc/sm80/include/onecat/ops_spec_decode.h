@@ -260,6 +260,19 @@ OnecatStatus onecat_spec_greedy_pack_draft_meta(
     int32_t verify_k, int32_t draft_block_size, int32_t max_draft_batch,
     int32_t dummy_state_slot, int32_t noise_token_id, OnecatStream stream);
 
+// How sure DSpark's drafter is that each draft holds if those before it did, between 0 and 1:
+// sigmoid(weight . [hidden state in front of the final norm, Markov embedding of the word before]).
+// hidden_fp32 [num_seqs, rows_per_seq, 4, hidden_size] with its weights pre_fp32 [.., 4], weight_fp32
+// [hidden_size + rank_dim], input_tokens [num_seqs, rows_per_seq] with the anchor in front,
+// draft_tokens and out_certainty [num_seqs, steps].
+OnecatStatus onecat_spec_draft_certainty(
+    const float* hidden_fp32, const float* pre_fp32,
+    const void* markov_embed_fp16, const float* weight_fp32,
+    const int32_t* input_tokens, const int32_t* draft_tokens,
+    float* out_certainty, int32_t num_seqs, int32_t rows_per_seq,
+    int32_t steps, int32_t hidden_size, int32_t rank_dim, int32_t full_vocab,
+    OnecatStream stream);
+
 // ---- Draft Block Over Per-Sequence Context Rings ----
 // The last `ring_blocks * block_size` context rows of the sequence in state slot s lie in
 // a ring of its own: position p is KV row (s * ring rows + p % ring rows). For one block of

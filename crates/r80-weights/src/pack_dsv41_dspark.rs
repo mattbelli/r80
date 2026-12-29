@@ -123,6 +123,17 @@ pub fn pack_deepseek_v41_dspark(
         "markov_embed.weight",
         opts.checksum,
     )?;
+    // How sure the drafter is of its words. The engine cuts its rounds by it.
+    let confidence = format!("mtp.{last_l}.confidence_head.proj.weight");
+    if store.meta(&confidence).is_some() {
+        emit_rep_fp32(
+            &mut writers,
+            &store,
+            &confidence,
+            "confidence_head.weight",
+            opts.checksum,
+        )?;
+    }
 
     for l in 0..num_layers {
         let sp = format!("mtp.{l}");

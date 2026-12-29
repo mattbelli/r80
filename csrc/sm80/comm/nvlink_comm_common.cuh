@@ -283,6 +283,21 @@ static __device__ __forceinline__ uint32_t ld_acquire_sys_u32(const uint32_t* pt
   return val;
 }
 
+/// A wait for another card. One that takes longer than a minute means that the card or its program is gone: the kernel then ends with an
+/// error that the engine sees, instead of keeping this card busy for ever. The clock is read once in 65,536 turns, so that a wait of the
+/// usual length costs no more than the count.
+struct PeerWait {
+  uint32_t turns = 0u;
+  uint64_t since = 0u;
+  __device__ __forceinline__ void turn() {
+    if ((++turns & 0xFFFFu) != 0u) return;
+    uint64_t now;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
+    if (since == 0u) since = now;
+    if (now - since > 60000000000ull) __trap();
+  }
+};
+
 /// Until all blocks of the launch have counted themselves in `*started`. This has to be an acquire: ptxas removes an empty loop around
 /// `ld.global.cv`, and then a block that starts late reads what the next launch is meant to read.
 static __device__ __forceinline__ void wait_for_all_blocks(const uint32_t* started) {
@@ -375,10 +390,8 @@ static __device__ __forceinline__ void p2p_st_u2(uint8_t* base, size_t idx,
 
 static __device__ __forceinline__ uint2 p2p_ll_poll(const uint4* addr,
                                                     uint32_t gen) {
-  uint4 v;
-  do {
-    v = ld_volatile_v4_u32(addr);
-  } while (v.y != gen || v.w != gen);
+  uint4 v = ld_volatile_v4_u32(addr);
+  for (PeerWait wait; v.y != gen || v.w != gen; wait.turn()) v = ld_volatile_v4_u32(addr);
   return make_uint2(v.x, v.z);
 }
 
@@ -519,10 +532,8 @@ static __device__ __forceinline__ bool ll_ar_ready_u4(uint4 v) {
 
 template <bool HALF>
 static __device__ __forceinline__ uint4 ll_ar_poll_peer(const uint4* addr) {
-  uint4 v;
-  do {
-    v = ld_volatile_v4_u32(addr);
-  } while (!ll_ar_ready_u4<HALF>(v));
+  uint4 v = ld_volatile_v4_u32(addr);
+  for (PeerWait wait; !ll_ar_ready_u4<HALF>(v); wait.turn()) v = ld_volatile_v4_u32(addr);
   return v;
 }
 
@@ -768,8 +779,7 @@ static __device__ __forceinline__ void p2p_block_barrier(uint32_t* const* flags_
     st_release_sys_u32(&flags_slot[p][base + static_cast<uint32_t>(self)], gen);
     const uint32_t* my_flag =
         &flags_slot[self][base + static_cast<uint32_t>(p)];
-    while (static_cast<int32_t>(ld_acquire_sys_u32(my_flag) - gen) < 0) {
-    }
+    for (PeerWait wait; static_cast<int32_t>(ld_acquire_sys_u32(my_flag) - gen) < 0;) wait.turn();
   }
   __syncthreads();
 }
