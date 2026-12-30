@@ -13,6 +13,7 @@ All notable changes to **r80** (Pure-Rust 2024 + AOT Ampere `sm_80` & Volta `sm_
 - **8-Bit FP8 Dense Tiles & 8-Bit TP Sums (ABI `20310`)**: Load-time 8-bit FP8 dense tile kernels and 8-bit inter-GPU PCIe chain all-reduce (`sm80_sum8.cu`).
 - **Draft certainty for DeepSeek-V4.1**: `r80 pack` keeps the drafter's `confidence_head`, and each round checks only as many drafted tokens as are likely to hold (new kernel `onecat_spec_draft_certainty`, `sm_80` and `sm_70`). +2.2 / +4.4 / +1.1 % writing speed for 1 / 2 / 4 users. Drafters packed without the head work as before.
 - **Late-layer drop for DeepSeek-V4.1**: chunks of a long prompt stop before layers 21–39, which remember only the last 128 tokens. The result is exact. Reading is 1.35x as fast at 5.7K tokens, 1.62x at 16K and 1.81x at 64K (8,678 tok/s on 3x A100). `ONECAT_DSV41_LATE_DROP=0` switches it off.
+- **Output head of DeepSeek-V4.1 in 8 bits only**: once the 8-bit head is built, the memory of its FP16 rows goes to the RoPE caches and window rings. On 3x A100 80GB that makes room for 938K tokens of context with 8 users, instead of 671K with 4.
 - **Time limit for waits between cards**: a card that is gone ends in an error after a minute instead of a hang.
 
 ### Fixed

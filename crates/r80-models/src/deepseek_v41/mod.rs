@@ -25,6 +25,7 @@ mod engram_reader;
 mod engram_rows;
 mod fitq;
 mod forward;
+mod head;
 mod hicache;
 mod init;
 mod layers;

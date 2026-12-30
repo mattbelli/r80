@@ -56,6 +56,7 @@ pub mod rebalance_pp;
 pub mod safetensors;
 mod slice_io;
 pub mod source;
+pub mod spare_room;
 mod st_reader;
 mod stream_writer;
 
@@ -136,3 +137,4 @@ pub use safetensors::{
     SafetensorsSource, bf16_to_fp16_slice, bf16_to_fp16_vec, f32_to_fp16_slice, f32_to_fp16_vec,
 };
 pub use source::{SourceDtype, SourceFormat, SourceTensorMeta, WeightSource};
+pub use spare_room::SpareRoom;

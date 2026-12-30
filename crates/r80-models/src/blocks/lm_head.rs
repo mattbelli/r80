@@ -22,45 +22,13 @@ use r80_ops::{
 use r80_plan::{LmHeadAccelPolicy, LmHeadTop1Policy};
 use tracing::warn;
 
-use crate::LinearWeight;
-
 use super::lm_head_quant::{
     BoundedW8A8State, HotNvfp4DraftHead, HotQpnDraftHead, PackedQpnWeight,
     build_hot_nvfp4_draft_head, init_bounded_w8a8, pack_qpn8_qpn4_lm_heads,
 };
 use super::lm_head_sm8::{Sm8LmHeadWeight, Sm8ScanCopy};
+use super::lm_head_weight::LmHeadWeight;
 use super::require_comm;
-
-/// Backing LM-head weight representation across all 5 model families.
-#[derive(Debug, Clone, Copy)]
-pub enum LmHeadWeight {
-    /// Generic polymorphic `LinearWeight` (FP16 / FP8 / NVFP4 / WNA16 / GGUF).
-    Linear(LinearWeight),
-    /// Raw FP16 `[vocab_local, hidden_size]` device pointer (Qwen3.5 / Qwen4 / DeepSeek-V4.1).
-    RawFp16(DevicePtr),
-    /// Inactive pipeline stage with no LM head (DeepSeek-V4.1 PP stages `0..PP-1`).
-    Inactive,
-}
-
-impl LmHeadWeight {
-    #[inline]
-    pub fn as_fp16_ptr(&self) -> Option<DevicePtr> {
-        match *self {
-            Self::RawFp16(p) if !p.is_null() => Some(p),
-            Self::Linear(LinearWeight::Fp16 { weight, .. }) if !weight.is_null() => Some(weight),
-            _ => None,
-        }
-    }
-
-    #[inline]
-    pub fn is_active(&self) -> bool {
-        match *self {
-            Self::Inactive => false,
-            Self::RawFp16(p) => !p.is_null(),
-            Self::Linear(_) => true,
-        }
-    }
-}
 
 /// Construction parameters for `UnifiedLmHead`.
 pub struct LmHeadConfig {
@@ -461,6 +429,9 @@ impl UnifiedLmHead {
         if !self.try_project_sm8_logits(sess, lm_input, num_rows, stream)? {
             match self.weight {
                 LmHeadWeight::Inactive => Ok(()),
+                LmHeadWeight::Only8Bit => {
+                    bail!("the 8-bit output head needs its input at a multiple of 16 bytes")
+                }
                 LmHeadWeight::RawFp16(w_ptr) => {
                     let n_align = if min_hmma_vocab >= 4096 { 32 } else { 8 };
                     if hmma_max_m > 0

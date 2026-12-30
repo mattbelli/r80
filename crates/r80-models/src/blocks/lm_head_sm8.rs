@@ -17,8 +17,9 @@ use r80_ops::{
 use tracing::{info, warn};
 
 use super::is_unsupported;
-use super::lm_head::{LmHeadWeight, UnifiedLmHead};
+use super::lm_head::UnifiedLmHead;
 use super::lm_head_quant::PackedQpnWeight;
+use super::lm_head_weight::LmHeadWeight;
 
 /// Model-agnostic SM80 sign-magnitude INT8 LM-head weight (`m16n8k16` FP16/BF16 TensorCore).
 pub struct Sm8LmHeadWeight {
@@ -307,6 +308,17 @@ impl UnifiedLmHead {
             )?;
         }
         Ok(())
+    }
+
+    /// Gives the FP16 rows up when the 8-bit and the 4-bit copy can do everything without them. Afterwards a verify step
+    /// scores every word with the 8-bit copy and takes the best one from there. `false`: the rows are still needed.
+    pub fn give_up_fp16(&mut self) -> bool {
+        let raw = matches!(self.weight, LmHeadWeight::RawFp16(p) if !p.is_null());
+        let copies = self.sm8_int8.as_ref().is_some_and(|w| w.is_fp16) && self.qpn4_draft.is_some();
+        if raw && copies {
+            self.weight = LmHeadWeight::Only8Bit;
+        }
+        raw && copies
     }
 
     /// The pack-file SM8 matrix behind this head, when this rank owns a vocabulary slice.

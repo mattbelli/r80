@@ -84,7 +84,7 @@ impl Default for LoadOptions {
 
 /// Owns the single contiguous 256B-aligned VRAM Weight Arena for one GPU rank.
 pub struct WeightArena {
-    arena: DeviceBuffer,
+    pub(crate) arena: Arc<DeviceBuffer>,
     pack_dir: PathBuf,
     pub header: OnecwHeader,
     pub manifest: OnecwManifest,
@@ -342,7 +342,7 @@ impl WeightArena {
         );
 
         Ok(Self {
-            arena,
+            arena: Arc::new(arena),
             pack_dir: pack_dir.to_path_buf(),
             header,
             manifest,

@@ -13,12 +13,10 @@ use r80_weights::WeightArena;
 use tracing::info;
 
 use crate::LinearWeight;
-use crate::blocks::{
-    LmHeadConfig, LmHeadWeight, StepDeviceStaging, StepStagingConfig, UnifiedLmHead, WordTable,
-    resolve_max_batch,
-};
+use crate::blocks::{StepDeviceStaging, StepStagingConfig, WordTable, resolve_max_batch};
 
 use super::engram_host::{EngramDmaRing, load_shared_engram_host};
+use super::head::{HeadShape, build_head};
 use super::layers::{Halves, SharedBuffers};
 use super::profile::LayerProfiler;
 use super::types::{
@@ -43,7 +41,7 @@ impl DeepseekV41Rank {
 
     pub fn new_with_pp(
         sess: &Session,
-        arena: WeightArena,
+        mut arena: WeightArena,
         model_cfg: &ModelConfig,
         plan: &SM70ExecutionPlan,
         rank: usize,
@@ -144,25 +142,6 @@ impl DeepseekV41Rank {
         let final_norm = arena
             .get_opt("norm.weight")
             .map_or(DevicePtr::null(), |(_, p)| DevicePtr::from_raw(p));
-        let (lm_head_ptr, lm_head_vocab_local, lm_head_vocab_offset, lm_head_sharded) = match arena
-            .get_opt("lm_head.weight")
-        {
-            Some((meta, p)) => {
-                let ptr = DevicePtr::from_raw(p);
-                let n = meta.shape.first().copied().unwrap_or(vocab_size as i64) as i32;
-                if n == vocab_size {
-                    (ptr, vocab_size, 0, false)
-                } else if n > 0 && n * (tp_size as i32) == vocab_size {
-                    (ptr, n, (rank as i32) * n, true)
-                } else {
-                    bail!(
-                        "unexpected lm_head.weight dim0={n} for vocab_size={vocab_size} tp={tp_size}"
-                    );
-                }
-            }
-            None => (DevicePtr::null(), 0, 0, false),
-        };
-
         let max_batch = resolve_max_batch(plan);
         let dummy_state_slot = max_batch as i32;
         let active_state_slots = max_batch + 1;
@@ -242,10 +221,29 @@ impl DeepseekV41Rank {
             stream,
         )?;
 
+        let max_verify_tokens =
+            (max_batch * DSPARK_VERIFY_K).max(DSPARK_MAX_DRAFT_BATCH * DSPARK_BLOCK_SIZE);
+        // The head first: the bytes of its FP16 rows take the RoPE caches and the first window rings.
+        let (lm_head, mut spare) = build_head(
+            sess,
+            &mut arena,
+            plan,
+            &HeadShape {
+                rank,
+                vocab_size,
+                unpadded_vocab_size: model_cfg.unpadded_vocab_size as i32,
+                hidden_size,
+                max_verify_tokens,
+                max_batch,
+            },
+            stream,
+        )?;
+        let has_lm_head = lm_head.is_active();
+
         // Dual RoPE caches: window (base=10k) and compressed (base=160k YaRN).
         let max_rope_pos = plan.max_context.max(16384) as i32;
-        let window_rope_cache = sess.alloc_buffer((max_rope_pos as usize) * 64 * 4)?;
-        let compressed_rope_cache = sess.alloc_buffer((max_rope_pos as usize) * 64 * 4)?;
+        let window_rope_cache = spare.alloc_buffer(sess, (max_rope_pos as usize) * 64 * 4)?;
+        let compressed_rope_cache = spare.alloc_buffer(sess, (max_rope_pos as usize) * 64 * 4)?;
         ops_mla::rope_init_cache(
             DeviceMutPtr::from_buf(&window_rope_cache),
             max_rope_pos,
@@ -313,8 +311,6 @@ impl DeepseekV41Rank {
         let c2_rows = if num_c2_states > 0 { part_rows } else { 0 };
         let d_c2_kv_fp32 = sess.alloc_buffer(c2_rows * 512 * 4)?;
         let d_c2_score_fp32 = sess.alloc_buffer(c2_rows * 512 * 4)?;
-        let max_verify_tokens =
-            (max_batch * DSPARK_VERIFY_K).max(DSPARK_MAX_DRAFT_BATCH * DSPARK_BLOCK_SIZE);
         let mut c2_verify_hists = Vec::with_capacity(num_c2_states);
         let mut c2_slot_hists = Vec::with_capacity(num_c2_states);
         for _ in 0..num_c2_states {
@@ -478,44 +474,6 @@ impl DeepseekV41Rank {
             sess.alloc_buffer(0)?
         };
 
-        let has_lm_head = !lm_head_ptr.is_null();
-        let mut lm_head = UnifiedLmHead::new(
-            sess,
-            LmHeadConfig {
-                rank,
-                tp_size,
-                vocab_size,
-                hidden_size,
-                vocab_local: lm_head_vocab_local,
-                vocab_offset: lm_head_vocab_offset,
-                sharded: lm_head_sharded,
-                max_logit_rows: max_verify_tokens,
-                max_full_logit_rows: max_batch,
-                max_last_hidden_rows: max_verify_tokens,
-                alloc_packed_argmax: false,
-                alloc_verify_tokens: if has_lm_head {
-                    max_verify_tokens.max(64)
-                } else {
-                    0
-                },
-                lm_head_policy: plan.accel.lm_head.policy,
-                top1_policy: plan.accel.lm_head_top1.policy,
-                weight: if has_lm_head {
-                    LmHeadWeight::RawFp16(lm_head_ptr)
-                } else {
-                    LmHeadWeight::Inactive
-                },
-            },
-            stream,
-        )?
-        .with_unpadded_vocab_size(model_cfg.unpadded_vocab_size as i32);
-        if has_lm_head {
-            if lm_head.init_sm8_int8_head(sess, stream)? {
-                lm_head.init_qpn4_draft_head(sess, stream)?;
-            } else {
-                lm_head.init_qpn8_qpn4_heads(sess, true, stream)?;
-            }
-        }
         let d_shared_workspace = sess.alloc_buffer(16 * 1024 * 1024)?;
         let shared_stream = Stream::new(sess, false)?;
         let ev_shared_start = Event::new(sess, false)?;
@@ -565,7 +523,7 @@ impl DeepseekV41Rank {
         let win_ring_bytes_per_layer = total_state_slots * (DSV41_WIN_RING_LEN as usize) * 512 * 2;
         let mut win_ring_caches = Vec::with_capacity(layers.len());
         for _ in 0..layers.len() {
-            win_ring_caches.push(sess.alloc_zeroed(win_ring_bytes_per_layer, stream)?);
+            win_ring_caches.push(spare.alloc_zeroed(sess, win_ring_bytes_per_layer, stream)?);
         }
 
         // Per-physical-block INT8 compressed KV (512B + 32B scales = 544B/row) +
@@ -637,6 +595,7 @@ impl DeepseekV41Rank {
             phys_kv_blocks = total_phys_blocks,
             kv_tokens = usable_kv_blocks * (block_size as usize),
             num_prefix_slots,
+            spare_mb = spare.used() >> 20,
             has_stage_engram,
             has_vision,
             import_kv = import_kv_source.is_some(),
