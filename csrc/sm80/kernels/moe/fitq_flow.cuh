@@ -489,11 +489,11 @@ __device__ __forceinline__ void flow_gate_up(const FlowParams& f, const FlowTile
   if (tid < it.rows) facts.in[tid] = *reinterpret_cast<const FlowInputFit*>(row_at(tid) + F::kHiddenDim);
   if (tid == 127) finished = atomicAdd(done, 1) + 1;
   __syncthreads();
-  const int r = blocks - finished;
-  if (r >= it.rows) return;
+  const int r0 = blocks - finished;
+  if (r0 >= it.rows) return;
   int place = 0;
   if (tid == 0) {
-    if (r == 0) {
+    if (r0 == 0) {
       place = atomicAdd(f.header + 1, 1);
     } else {
       while (fresh(done) < blocks) asm volatile("nanosleep.u32 64;");
@@ -501,12 +501,17 @@ __device__ __forceinline__ void flow_gate_up(const FlowParams& f, const FlowTile
   }
   __syncthreads();
   __threadfence();
-  open_row<kIntermediate, kParts>(f, tile, r, facts, it.missing, values);
+  int opened_here = 0;
+  for (int r = r0; r < it.rows; r += blocks) {
+    if (opened_here > 0) __syncthreads();
+    open_row<kIntermediate, kParts>(f, tile, r, facts, it.missing, values);
+    ++opened_here;
+  }
   __threadfence();
   __syncthreads();
   if (tid == 0) {
     // The place of the tile on the list, from the block that came last, and the rows that are open.
-    const uint32_t mine = (static_cast<uint32_t>(place) << 8) + 1u;
+    const uint32_t mine = (static_cast<uint32_t>(place) << 8) + static_cast<uint32_t>(opened_here);
     const uint32_t all = atomicAdd(&f.tiles[item / F::kGateUpBlocks].open, mine) + mine;
     if (static_cast<int>(all & 255u) == it.rows) {
       const auto put = [](int64_t* at, int64_t word) {

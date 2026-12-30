@@ -306,6 +306,73 @@ pub fn spec_markov_multi_step_bf16(
     Ok(())
 }
 
+#[inline]
+pub fn spec_markov_quant_head_i8(
+    head_bf16: DevicePtr,
+    out_head_i8: DeviceMutPtr,
+    out_head_scales: DeviceMutPtr,
+    num_rows: i32,
+    rank_dim: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_spec_markov_quant_head_i8(
+            head_bf16.as_ptr(),
+            out_head_i8.as_mut_ptr(),
+            out_head_scales.as_typed_mut_ptr::<f32>(),
+            num_rows,
+            rank_dim,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn spec_dspark_compact_meta(
+    tokens_in: DevicePtr,
+    positions_in: DevicePtr,
+    tokens_out: DeviceMutPtr,
+    positions_out: DeviceMutPtr,
+    batch_size: i32,
+    src_blk: i32,
+    dst_blk: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_spec_dspark_compact_meta(
+            tokens_in.as_typed_ptr::<i32>(),
+            positions_in.as_typed_ptr::<i32>(),
+            tokens_out.as_typed_mut_ptr::<i32>(),
+            positions_out.as_typed_mut_ptr::<i32>(),
+            batch_size,
+            src_blk,
+            dst_blk,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+#[inline]
+pub fn spec_markov_multi_step_i8(
+    desc: &OnecatSpecMarkovDesc,
+    markov_head_i8: DevicePtr,
+    markov_head_scales: DevicePtr,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_spec_markov_multi_step_i8(
+            desc,
+            markov_head_i8.as_ptr(),
+            markov_head_scales.as_typed_ptr::<f32>(),
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
 /// Typed argument bundle for zero-CPU-sync greedy verify accept + coalesced draft metadata packing.
 #[derive(Debug, Copy, Clone)]
 pub struct SpecGreedyPackDraftMetaArgs {

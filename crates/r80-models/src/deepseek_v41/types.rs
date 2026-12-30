@@ -143,8 +143,9 @@ pub(super) const DSV41_ENGRAM_PAD_TOKEN_ID: usize = 2;
 pub(super) const DSV41_IMAGE_TOKEN_ID: i32 = 129_264;
 pub(super) const DSV41_ENGRAM_PREAD_THREADS: usize = 64;
 
-pub const DSPARK_BLOCK_SIZE: usize = 5;
-pub const DSPARK_VERIFY_K: usize = 6;
+pub const DSPARK_BLOCK_SIZE: usize = 7;
+pub const DSPARK_TRIM_BLOCK_SIZE: usize = 5;
+pub const DSPARK_VERIFY_K: usize = 8;
 pub const PP_RING_SLOTS: usize = 2;
 pub const PP_ASYNC_MAX_TOKENS: usize = 4096;
 pub(super) const DSPARK_NOISE_TOKEN_ID: i32 = 128799;
@@ -470,12 +471,14 @@ pub(super) struct DsparkDrafter {
     pub(super) d_ctx_positions: DeviceBuffer, // [DSPARK_AUX_MAX_TOKS] i32
     /// Coalesced 832B device staging buffer holding `[tokens, positions, slots, anchors, markov_prev]`.
     pub(super) d_draft_meta: DeviceBuffer,
-    pub(super) d_draft_query_kv: DeviceBuffer, // [DSPARK_MAX_DRAFT_BATCH * 5, 512] FP16
+    pub(super) d_draft_meta_trim: DeviceBuffer, // Compact [tokens, positions] for eff_blk=5
+    pub(super) d_draft_query_kv: DeviceBuffer,  // [DSPARK_MAX_DRAFT_BATCH * 5, 512] FP16
     pub(super) d_markov_local_pair: DeviceBuffer, // [DSPARK_MAX_DRAFT_BATCH, 2] FP32
     pub(super) d_markov_gather_pair: DeviceBuffer, // [tp_size, DSPARK_MAX_DRAFT_BATCH, 2] FP32
     pub(super) d_markov_state_ws: DeviceBuffer, // Persistent 80-CTA Markov ctrl + workspace (16 KiB)
-    pub(super) d_draft_out: DeviceBuffer,       // [DSPARK_MAX_DRAFT_BATCH * 5] i32
-    pub(super) d_certainty: DeviceBuffer,       // [DSPARK_MAX_DRAFT_BATCH * 5] FP32
+    pub(super) markov_head_i8: Option<(DeviceBuffer, DeviceBuffer)>, // Local INT8 [vocab_local, 256] + FP32 scales
+    pub(super) d_draft_out: DeviceBuffer, // [DSPARK_MAX_DRAFT_BATCH * 5] i32
+    pub(super) d_certainty: DeviceBuffer, // [DSPARK_MAX_DRAFT_BATCH * 5] FP32
     pub(super) gpu_draws: GpuDraws,
     pub(super) h_aux_src_idx: PinnedBuf<i32>,
     pub(super) h_ctx_slots: PinnedBuf<i32>,
@@ -494,6 +497,32 @@ impl DsparkDrafter {
     #[inline]
     pub(super) fn draft_tokens_ptr(&self) -> DevicePtr {
         DevicePtr::from_buf_offset(&self.d_draft_meta, DSPARK_META_OFF_TOKENS * 4)
+    }
+
+    #[inline]
+    pub(super) fn trim_tokens_ptr(&self) -> DevicePtr {
+        DevicePtr::from_buf(&self.d_draft_meta_trim)
+    }
+
+    #[inline]
+    pub(super) fn trim_tokens_mut_ptr(&self) -> DeviceMutPtr {
+        DeviceMutPtr::from_buf(&self.d_draft_meta_trim)
+    }
+
+    #[inline]
+    pub(super) fn trim_positions_ptr(&self) -> DevicePtr {
+        DevicePtr::from_buf_offset(
+            &self.d_draft_meta_trim,
+            DSPARK_MAX_DRAFT_BATCH * DSPARK_TRIM_BLOCK_SIZE * 4,
+        )
+    }
+
+    #[inline]
+    pub(super) fn trim_positions_mut_ptr(&self) -> DeviceMutPtr {
+        DeviceMutPtr::from_buf_offset(
+            &self.d_draft_meta_trim,
+            DSPARK_MAX_DRAFT_BATCH * DSPARK_TRIM_BLOCK_SIZE * 4,
+        )
     }
 
     #[inline]

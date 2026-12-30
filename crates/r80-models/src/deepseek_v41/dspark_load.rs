@@ -16,7 +16,9 @@ use r80_plan::{AccelDecision, SpecAccelPolicy};
 use r80_weights::{LoadOptions, WeightArena};
 use tracing::{info, warn};
 
-use crate::blocks::{BucketedGraphRunner, DraftHandoff, GpuDraws, GraphBucketPolicy};
+use crate::blocks::{
+    BucketedGraphRunner, DraftHandoff, GpuDraws, GraphBucketPolicy, is_unsupported,
+};
 use crate::{LinearWeight, StepInput};
 
 use super::DeepseekV41Rank;
@@ -26,8 +28,8 @@ use super::types::{
     DSPARK_MARKOV_RANK, DSPARK_MAX_DRAFT_BATCH, DSPARK_META_I32_LEN, DSPARK_META_MAX_DT,
     DSPARK_META_OFF_ANCHORS, DSPARK_META_OFF_MARKOV_PREV, DSPARK_META_OFF_POSITIONS,
     DSPARK_META_OFF_SLOTS, DSPARK_META_OFF_TOKENS, DSPARK_NOISE_TOKEN_ID, DSPARK_NUM_EXPERTS,
-    DSPARK_NUM_LAYERS, DSPARK_RING_LEN, DSPARK_TOP_K, DSPARK_VERIFY_K, DSV41_SLIDING_WINDOW,
-    DsparkDrafter, DsparkLayer, MhcWeights, MoeWeights, prepack_fp8_in_place,
+    DSPARK_NUM_LAYERS, DSPARK_RING_LEN, DSPARK_TOP_K, DSPARK_TRIM_BLOCK_SIZE, DSPARK_VERIFY_K,
+    DSV41_SLIDING_WINDOW, DsparkDrafter, DsparkLayer, MhcWeights, MoeWeights, prepack_fp8_in_place,
 };
 
 impl DeepseekV41Rank {
@@ -414,6 +416,8 @@ impl DeepseekV41Rank {
         let d_ctx_slots = sess.alloc_zeroed(DSPARK_AUX_MAX_TOKS * 4, stream)?;
         let d_ctx_positions = sess.alloc_zeroed(DSPARK_AUX_MAX_TOKS * 4, stream)?;
         let d_draft_meta = sess.alloc_zeroed(DSPARK_META_I32_LEN * 4, stream)?;
+        let d_draft_meta_trim =
+            sess.alloc_zeroed(2 * max_db * DSPARK_TRIM_BLOCK_SIZE * 4, stream)?;
         let d_draft_query_kv = sess.alloc_zeroed(max_dt * 512 * 2, stream)?;
         let d_markov_local_pair = sess.alloc_zeroed(max_db * 2 * 4, stream)?;
         let d_markov_gather_pair = sess.alloc_zeroed(self.tp_size * max_db * 2 * 4, stream)?;
@@ -447,16 +451,43 @@ impl DeepseekV41Rank {
 
         // Preload persistent 5-step Markov CUDA module on each rank BEFORE TP4 barrier so
         // CUDA 12 lazy module loading never deadlocks under concurrent NVLink P2P polling.
-        ops_spec::spec_markov_multi_step_bf16(
-            &OnecatSpecMarkovDesc {
-                block_size: DSPARK_BLOCK_SIZE as i32,
-                local_vocab: self.lm_head.vocab_local,
-                full_vocab: self.vocab_size,
-                vocab_start: self.lm_head.vocab_offset,
-                ..Default::default()
-            },
+        let preload_desc = OnecatSpecMarkovDesc {
+            block_size: DSPARK_BLOCK_SIZE as i32,
+            local_vocab: self.lm_head.vocab_local,
+            full_vocab: self.vocab_size,
+            vocab_start: self.lm_head.vocab_offset,
+            ..Default::default()
+        };
+        ops_spec::spec_markov_multi_step_bf16(&preload_desc, stream)?;
+        let has_markov_i8 = match ops_spec::spec_markov_multi_step_i8(
+            &preload_desc,
+            DevicePtr::null(),
+            DevicePtr::null(),
             stream,
-        )?;
+        ) {
+            Ok(()) => true,
+            Err(e) if is_unsupported(&e) => false, // sm_70 keeps the BF16 head
+            Err(e) => return Err(e),
+        };
+        let want_markov_i8 = has_markov_i8
+            && std::env::var("ONECAT_DSV41_MARKOV_I8").ok().as_deref() != Some("0")
+            && self.lm_head.vocab_local > 0;
+        let markov_head_i8 = if want_markov_i8 {
+            let vloc = self.lm_head.vocab_local as usize;
+            let d_i8 = sess.alloc_buffer(vloc * (DSPARK_MARKOV_RANK as usize))?;
+            let d_sc = sess.alloc_buffer(vloc * 4)?;
+            ops_spec::spec_markov_quant_head_i8(
+                markov_head_bf16,
+                DeviceMutPtr::from_buf(&d_i8),
+                DeviceMutPtr::from_buf(&d_sc),
+                self.lm_head.vocab_local,
+                DSPARK_MARKOV_RANK,
+                stream,
+            )?;
+            Some((d_i8, d_sc))
+        } else {
+            None
+        };
         ops_mem::stream_sync(stream)?;
         // Warm up Stage 3 TP4 NVLink P2P-LL top1x handle in lockstep before any graph capture.
         let p2p_ll_top1x = self.lm_head.ensure_p2p_ll_ready(tp_comm, false)?.is_some();
@@ -469,6 +500,7 @@ impl DeepseekV41Rank {
             ring_mb = (ring_bytes * DSPARK_NUM_LAYERS) / (1024 * 1024),
             dspark_qpn8_count,
             p2p_ll_top1x,
+            markov_i8 = markov_head_i8.is_some(),
             says_certainty = confidence_head.is_some(),
             "loaded DSpark5 speculative drafter on Stage 3 (QPN + QPN8 prepacked)"
         );
@@ -489,10 +521,12 @@ impl DeepseekV41Rank {
             d_ctx_slots,
             d_ctx_positions,
             d_draft_meta,
+            d_draft_meta_trim,
             d_draft_query_kv,
             d_markov_local_pair,
             d_markov_gather_pair,
             d_markov_state_ws,
+            markov_head_i8,
             d_draft_out,
             d_certainty,
             gpu_draws: GpuDraws::new(sess, super::draws::DRAFT_SHARPNESS, self.tp_size, stream)?,
@@ -587,14 +621,24 @@ impl DeepseekV41Rank {
 
         // Also capture Track B trimmed `(b, draft_steps)` graphs so high-concurrency dynamic-K
         // rounds skip unused trailing `lm_head` rows & Markov transition steps!
-        const TRIMMED_SHAPES: [(usize, usize); 9] = [
+        const TRIMMED_SHAPES: [(usize, usize); 19] = [
+            (1, 5),
             (1, 4),
             (1, 3),
             (1, 2),
+            (2, 5),
+            (2, 4),
             (2, 3),
             (2, 2),
+            (4, 5),
+            (4, 4),
+            (4, 3),
             (4, 2),
+            (8, 5),
+            (8, 4),
+            (8, 3),
             (8, 2),
+            (16, 3),
             (16, 2),
             (16, 1),
         ];

@@ -23,7 +23,8 @@ use super::types::{
     DSPARK_AUX_MAX_TOKS, DSPARK_BLOCK_SIZE, DSPARK_MARKOV_RANK, DSPARK_MAX_DRAFT_BATCH,
     DSPARK_META_OFF_ANCHORS, DSPARK_META_OFF_MARKOV_PREV, DSPARK_META_OFF_POSITIONS,
     DSPARK_META_OFF_SLOTS, DSPARK_META_OFF_TOKENS, DSPARK_NOISE_TOKEN_ID, DSPARK_NUM_EXPERTS,
-    DSPARK_RING_LEN, DSPARK_TOP_K, DSPARK_VERIFY_K, DSV41_RMS_EPS, linear_forward_fast,
+    DSPARK_RING_LEN, DSPARK_TOP_K, DSPARK_TRIM_BLOCK_SIZE, DSPARK_VERIFY_K, DSV41_RMS_EPS,
+    linear_forward_fast,
 };
 
 pub(super) const fn dspark_trimmed_graph_key(batch_size: usize, draft_steps: usize) -> usize {
@@ -156,16 +157,40 @@ impl DeepseekV41Rank {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("DSpark5 drafter not loaded"))?;
         let b = batch_size as i32;
-        let t = (batch_size * DSPARK_BLOCK_SIZE) as i32;
         let steps = draft_steps.clamp(1, DSPARK_BLOCK_SIZE);
+        // Because positions 0..4 attend strictly to 0..4 under DSpark7's prefix boundary,
+        // trimmed rounds (steps <= 5) run all 3 DSpark layers on eff_blk=5 tokens/seq
+        // bit-identically while cutting C4/C8 draft MoE+MLA+AR rows by 28.6%.
+        let eff_blk = if steps <= DSPARK_TRIM_BLOCK_SIZE {
+            DSPARK_TRIM_BLOCK_SIZE
+        } else {
+            DSPARK_BLOCK_SIZE
+        };
+        let t = (batch_size * eff_blk) as i32;
         let ws_ptr = DeviceMutPtr::from_buf(&self.d_workspace);
         let ws_bytes = self.d_workspace.len();
         let hidden_elems = (t as usize) * (self.hidden_size as usize);
         let softmax_scale = (self.head_dim as f32).sqrt().recip();
         let rope_ptr = DevicePtr::from_buf(&self.window_rope_cache);
 
+        let (tokens_ptr, positions_ptr) = if eff_blk < DSPARK_BLOCK_SIZE {
+            ops_spec::spec_dspark_compact_meta(
+                dspark.draft_tokens_ptr(),
+                dspark.draft_positions_ptr(),
+                dspark.trim_tokens_mut_ptr(),
+                dspark.trim_positions_mut_ptr(),
+                b,
+                DSPARK_BLOCK_SIZE as i32,
+                eff_blk as i32,
+                stream,
+            )?;
+            (dspark.trim_tokens_ptr(), dspark.trim_positions_ptr())
+        } else {
+            (dspark.draft_tokens_ptr(), dspark.draft_positions_ptr())
+        };
+
         ops_tensor::embedding_lookup_fp16(
-            dspark.draft_tokens_ptr(),
+            tokens_ptr,
             dspark.embed_tokens,
             DeviceMutPtr::from_buf(&self.d_block_in),
             t,
@@ -223,7 +248,7 @@ impl DeepseekV41Rank {
                     kv_norm_w_fp16: layer.kv_norm.as_ptr(),
                     out_kv_fp16: dspark.d_draft_query_kv.as_mut_ptr(),
                     cos_sin_cache: rope_ptr.as_typed_ptr::<f32>(),
-                    positions: dspark.draft_positions_ptr().as_typed_ptr::<i32>(),
+                    positions: positions_ptr.as_typed_ptr::<i32>(),
                     count: t,
                     num_q_heads: self.local_q_heads,
                     head_dim: self.head_dim,
@@ -245,7 +270,7 @@ impl DeepseekV41Rank {
                     cos_sin_cache: rope_ptr.as_typed_ptr::<f32>(),
                     out_fp16: self.d_attn_out.as_mut_ptr(),
                     num_seqs: b,
-                    block_size: DSPARK_BLOCK_SIZE as i32,
+                    block_size: eff_blk as i32,
                     ring_len: DSPARK_RING_LEN,
                     num_q_heads: self.local_q_heads,
                     head_dim: self.head_dim,
@@ -319,6 +344,7 @@ impl DeepseekV41Rank {
                 )?;
                 attn_mhc_precomputed = true;
             } else {
+                self.mix_beside.join(stream)?;
                 ops_mhc::hc_expand_fp32(
                     &OnecatHcCollapseExpandDesc {
                         block_out: moe_out_ptr.as_ptr(),
@@ -353,10 +379,10 @@ impl DeepseekV41Rank {
             },
             stream,
         )?;
-        let (lm_in_ptr, lm_rows) = if steps < DSPARK_BLOCK_SIZE {
+        let (lm_in_ptr, lm_rows) = if steps < eff_blk {
             let row_bytes = (self.hidden_size as usize) * 2;
             let keep_bytes = steps * row_bytes;
-            let src_stride = DSPARK_BLOCK_SIZE * row_bytes;
+            let src_stride = eff_blk * row_bytes;
             for s in 0..batch_size {
                 ops_mem::memcpy_d2d_async(
                     DeviceMutPtr::from_buf_offset(&self.d_block_in, s * keep_bytes),
@@ -377,9 +403,9 @@ impl DeepseekV41Rank {
         )?;
         self.lm_head.mask_padded_tail_fp16(lm_rows, stream)?;
 
-        // `steps` sequential Markov rank-256 transition steps (1..=5):
-        // Fast path: 1 single persistent kernel launch with inline 1-hop NVLink P2P-LL
-        // TP4 top-1 exchange (replaces 20 kernel launches + 5x 2-RTT AllGathers!).
+        // `steps` sequential Markov rank-256 transition steps (1..=7):
+        // Fast path: 100% full-vocab INT8 TensorCore (m16n8k32.s8 / __dp4a) + exact Gumbel
+        // upper-bound skip + 1-hop P2P-LL top-1 exchange (falls back to BF16 if disabled).
         let p2p_ll = self.lm_head.p2p_ll_handle();
         let steps_i32 = steps as i32;
         if self.tp_size == 1 || p2p_ll.is_some() {
@@ -388,29 +414,40 @@ impl DeepseekV41Rank {
             } else {
                 ptr::null_mut()
             };
-            ops_spec::spec_markov_multi_step_bf16(
-                &OnecatSpecMarkovDesc {
-                    base_logits_fp16: self.lm_head.d_logits.as_ptr(),
-                    markov_embed_fp16: dspark.markov_embed.as_ptr(),
-                    markov_head_bf16: dspark.markov_head_bf16.as_ptr(),
-                    prev_or_anchor_tokens: dspark.markov_prev_ptr().as_typed_ptr::<i32>(),
-                    draft_out: DeviceMutPtr::from_buf(&dspark.d_draft_out)
-                        .as_typed_mut_ptr::<i32>(),
-                    workspace: dspark.d_markov_state_ws.as_mut_ptr(),
-                    workspace_bytes: dspark.d_markov_state_ws.len(),
-                    p2p_ll_handle: p2p_raw,
-                    draw_temperatures: dspark.gpu_draws.draft_temperatures().as_typed_ptr::<f32>(),
-                    draw_seeds: dspark.gpu_draws.seeds().as_typed_ptr::<u64>(),
-                    draw_positions: dspark.draft_anchors_ptr().as_typed_ptr::<i32>(),
-                    num_seqs: b,
-                    block_size: steps_i32,
-                    local_vocab: self.lm_head.vocab_local,
-                    full_vocab: self.vocab_size,
-                    vocab_start: self.lm_head.vocab_offset,
-                    ..Default::default()
-                },
-                stream,
-            )?;
+            let embed_vocab = if self.lm_head.unpadded_vocab_size > 0 {
+                self.lm_head.unpadded_vocab_size
+            } else {
+                self.vocab_size
+            };
+            let mk_desc = OnecatSpecMarkovDesc {
+                base_logits_fp16: self.lm_head.d_logits.as_ptr(),
+                markov_embed_fp16: dspark.markov_embed.as_ptr(),
+                markov_head_bf16: dspark.markov_head_bf16.as_ptr(),
+                prev_or_anchor_tokens: dspark.markov_prev_ptr().as_typed_ptr::<i32>(),
+                draft_out: DeviceMutPtr::from_buf(&dspark.d_draft_out).as_typed_mut_ptr::<i32>(),
+                workspace: dspark.d_markov_state_ws.as_mut_ptr(),
+                workspace_bytes: dspark.d_markov_state_ws.len(),
+                p2p_ll_handle: p2p_raw,
+                draw_temperatures: dspark.gpu_draws.draft_temperatures().as_typed_ptr::<f32>(),
+                draw_seeds: dspark.gpu_draws.seeds().as_typed_ptr::<u64>(),
+                draw_positions: dspark.draft_anchors_ptr().as_typed_ptr::<i32>(),
+                num_seqs: b,
+                block_size: steps_i32,
+                local_vocab: self.lm_head.vocab_local,
+                full_vocab: embed_vocab,
+                vocab_start: self.lm_head.vocab_offset,
+                ..Default::default()
+            };
+            if let Some((d_head_i8, d_head_sc)) = &dspark.markov_head_i8 {
+                ops_spec::spec_markov_multi_step_i8(
+                    &mk_desc,
+                    DevicePtr::from_buf(d_head_i8),
+                    DevicePtr::from_buf(d_head_sc),
+                    stream,
+                )?;
+            } else {
+                ops_spec::spec_markov_multi_step_bf16(&mk_desc, stream)?;
+            }
         } else {
             for step in 0..steps_i32 {
                 ops_spec::spec_markov_step_local_argmax_bf16(
@@ -471,11 +508,11 @@ impl DeepseekV41Rank {
                     pre: DevicePtr::from_buf(&self.d_pre_a),
                     markov_embed: dspark.markov_embed,
                     weight,
-                    input_tokens: dspark.draft_tokens_ptr(),
+                    input_tokens: tokens_ptr,
                     draft_tokens: DevicePtr::from_buf(&dspark.d_draft_out),
                     out: DeviceMutPtr::from_buf(&dspark.d_certainty),
                     num_seqs: b,
-                    rows_per_seq: DSPARK_BLOCK_SIZE as i32,
+                    rows_per_seq: eff_blk as i32,
                     steps: steps_i32,
                     hidden_size: self.hidden_size,
                     rank_dim: DSPARK_MARKOV_RANK,

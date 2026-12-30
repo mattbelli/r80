@@ -55,3 +55,17 @@ SOFTWARE.
 FITQ 1.0 / FITQ 2.0 weight loading and trellis dequantization support
 interoperates with checkpoints produced by Morrowmake/fitq
 (https://github.com/Morrowmake/fitq).
+
+================================================================================
+3. DeepSeek-V4.1 drafting and prefill ideas
+================================================================================
+
+The 8-bit Markov head of the DeepSeek-V4.1 drafter, its longer blocks and the
+24-head prompt attention were written for r80 after studying these projects:
+
+- Morrowmake/DeepSeek-V4.1-Flash-1214-4x170HX-FITQ2-TensorFold
+  (https://github.com/Morrowmake/DeepSeek-V4.1-Flash-1214-4x170HX-FITQ2-TensorFold,
+  Apache License, Version 2.0), a recipe for TensorFold
+  (https://github.com/ashhart/TensorFold, Apache License, Version 2.0)
+- knapcio/ds41-fast (https://github.com/knapcio/ds41-fast), which that recipe
+  names as the origin of the 8-bit Markov head

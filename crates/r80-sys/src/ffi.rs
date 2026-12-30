@@ -8137,6 +8137,14 @@ unsafe extern "C" {
         desc: *const OnecatHcTransitionDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_hc_transition_streams_fp32(
+        desc: *const OnecatHcTransitionDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_hc_transition_mixes_fp32(
+        desc: *const OnecatHcTransitionDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_comm_ll_ar_mhc_transition_fp32(
         comm: OnecatComm,
         desc: *const OnecatHcTransitionDesc,
@@ -9144,6 +9152,30 @@ unsafe extern "C" {
     ) -> OnecatStatus;
     pub fn onecat_spec_markov_multi_step_bf16(
         desc: *const OnecatSpecMarkovDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_spec_markov_quant_head_i8(
+        head_bf16: *const c_void,
+        out_head_i8: *mut c_void,
+        out_head_scales: *mut f32,
+        num_rows: i32,
+        rank_dim: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_spec_dspark_compact_meta(
+        tokens_in: *const i32,
+        positions_in: *const i32,
+        tokens_out: *mut i32,
+        positions_out: *mut i32,
+        batch_size: i32,
+        src_blk: i32,
+        dst_blk: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_spec_markov_multi_step_i8(
+        desc: *const OnecatSpecMarkovDesc,
+        markov_head_i8: *const c_void,
+        markov_head_scales: *const f32,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_spec_greedy_pack_draft_meta(

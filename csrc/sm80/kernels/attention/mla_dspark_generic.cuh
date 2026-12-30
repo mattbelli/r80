@@ -204,7 +204,9 @@ spec_draft_attn_invrope_generic_kernel(
   float m_val = __ldg(attn_sink_fp32 + h);
   float l_val = 1.0f;
 
-  const int32_t width = 128 + block_size;
+  const int32_t q_key_limit =
+      (block_size > 5 && q_off < 5) ? 5 : block_size;
+  const int32_t width = 128 + q_key_limit;
   const __half* slot_ring =
       (slot >= 0) ? (ring_fp16 + static_cast<int64_t>(slot) * ring_len * head_dim)
                   : nullptr;

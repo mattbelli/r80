@@ -296,7 +296,12 @@ __global__ __launch_bounds__(256, 2) void v41_dspark_draft_attn_hmma_kernel(
 #pragma unroll
   for (int ti = 0; ti < 4; ++ti) wmma::fill_fragment(oacc[ti], 0.0f);
 
-  const int32_t width = 128 + block_size;
+  // Preserve bit-exact attention for the trained [0..5) prefix when block_size > 5:
+  // trained positions q_off < 5 attend only to query keys [0..5), while extended
+  // positions q_off >= 5 attend to all [0..block_size) query keys.
+  const int32_t q_key_limit =
+      (block_size > 5 && q_off < 5) ? 5 : block_size;
+  const int32_t width = 128 + q_key_limit;
   const int32_t nchunk = (width + KC16 - 1) / KC16;
   const half* slot_ring =
       (slot >= 0) ? (ring_fp16 + static_cast<size_t>(slot) * ring_len * D)

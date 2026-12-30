@@ -425,6 +425,7 @@ __global__ __launch_bounds__(256, 4) void v41_mhc_expand_collapse_proj80_h5120_k
 // Parallel-Chunk RMSNorm + Fast MUFU Sinkhorn Reducer (grid = (num_tokens, 6)):
 //   - blockIdx.y == 0   : reduces 25 rows of kSplits partials + fast Sinkhorn.
 //   - blockIdx.y == 1..5: 1 CTA per 1024-elem RMSNorm chunk (1 float4/thread!).
+// `first_part` shifts blockIdx.y, so that both kinds of blocks can also run as launches of their own.
 template <int kSplits>
 __global__ __launch_bounds__(256, 4) void v41_mhc_sinkhorn_reduce_scale_fast_kernel(
     const float* __restrict__ partials_fp32,
@@ -433,10 +434,10 @@ __global__ __launch_bounds__(256, 4) void v41_mhc_sinkhorn_reduce_scale_fast_ker
     const float* __restrict__ scale_fp32, const float* __restrict__ base_fp32,
     float* __restrict__ out_pre_fp32, float* __restrict__ out_post_fp32,
     float* __restrict__ out_comb_fp32, int32_t num_tokens, float norm_eps,
-    float hc_eps, int32_t sinkhorn_iters) {
+    float hc_eps, int32_t sinkhorn_iters, int32_t first_part) {
   static_assert(kSplits == 80 || kSplits == 160);
   const int32_t tok = static_cast<int32_t>(blockIdx.x);
-  const int32_t part = static_cast<int32_t>(blockIdx.y);
+  const int32_t part = static_cast<int32_t>(blockIdx.y) + first_part;
   if (tok >= num_tokens) return;
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t warp = tid >> 5;
@@ -1254,7 +1255,7 @@ OnecatStatus launch_v41_mhc_transition_proj80(
         static_cast<const __half*>(collapse_norm_w_fp16),
         static_cast<__half*>(collapse_out_fp16), next_scale_fp32, next_base_fp32,
         out_pre_fp32, out_post_fp32, out_comb_fp32, num_tokens, norm_eps, hc_eps,
-        sinkhorn_iters);
+        sinkhorn_iters, 0);
     return onecat::detail::check_cuda(
         cudaGetLastError(), "onecat_hc_transition_fp32(reduce160_scale)");
   }
@@ -1280,7 +1281,7 @@ OnecatStatus launch_v41_mhc_transition_proj80(
       static_cast<const __half*>(collapse_norm_w_fp16),
       static_cast<__half*>(collapse_out_fp16), next_scale_fp32, next_base_fp32,
       out_pre_fp32, out_post_fp32, out_comb_fp32, num_tokens, norm_eps, hc_eps,
-      sinkhorn_iters);
+      sinkhorn_iters, 0);
   return onecat::detail::check_cuda(
       cudaGetLastError(), "onecat_hc_transition_fp32(reduce80_scale)");
 }
@@ -1450,9 +1451,11 @@ OnecatStatus onecat_comm_ll_ar_mhc_transition_fp32(
       static_cast<__half*>(desc->collapse_out_fp16), desc->next_scale_fp32,
       desc->next_base_fp32, desc->out_pre_fp32, desc->out_post_fp32,
       desc->out_comb_fp32, num_tokens, desc->norm_eps, desc->hc_eps,
-      desc->sinkhorn_iters);
+      desc->sinkhorn_iters, 0);
   return onecat::detail::check_cuda(
       cudaGetLastError(), "onecat_comm_ll_ar_mhc_transition_fp32(reduce80)");
 }
 
 }  // extern "C"
+
+#include "mla_mhc_beside_sm80.cuh"

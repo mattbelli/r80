@@ -664,8 +664,13 @@ impl DeepseekV41Rank {
                 return Ok(());
             }
         }
+        let chunk_rows = if !use_dcp && self.local_q_heads == 24 && self.head_dim == 512 {
+            total.max(1)
+        } else {
+            DSV41_DCP_CHUNK_ROWS
+        };
         while row_start < total {
-            let rows = (total - row_start).min(DSV41_DCP_CHUNK_ROWS);
+            let rows = (total - row_start).min(chunk_rows);
             let o_slice_bytes = rows * q_row_bytes;
             let lse_slice_bytes = rows * lse_row_bytes;
             let slot_bytes = (o_slice_bytes + lse_slice_bytes).next_multiple_of(16);

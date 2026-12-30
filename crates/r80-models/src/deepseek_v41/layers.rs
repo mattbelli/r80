@@ -38,13 +38,14 @@ type ImageRuns = Vec<(i32, i32, bool)>;
 /// ```text
 /// | workspace              | q_full | attn_out |   Engram gate, attention
 /// | idx_scores | blk_max | |                       indexer (while nothing uses the workspace)
-/// | moe_workspace                              |   experts
+/// | moe_workspace                 | moe_out_fp32 | experts (and sum_experts before next attn)
 /// ```
 pub(super) struct SharedBuffers {
     pub(super) workspace: DeviceBuffer,
     pub(super) q_full: DeviceBuffer,
     pub(super) attn_out: DeviceBuffer,
     pub(super) moe_workspace: DeviceBuffer,
+    pub(super) moe_out_fp32: DeviceBuffer,
     pub(super) idx_scores: DeviceBuffer,
     pub(super) idx_blk_max: DeviceBuffer,
 }
@@ -53,22 +54,29 @@ impl SharedBuffers {
     pub(super) fn alloc(
         sess: &Session,
         workspace: usize,
+        moe_ws_need: usize,
+        moe_out_bytes: usize,
         q_bytes: usize,
         score_bytes: usize,
         blk_max_bytes: usize,
     ) -> Result<Self> {
         let q_bytes = q_bytes.next_multiple_of(256);
         let blk_max_at = score_bytes.next_multiple_of(256);
+        let moe_out_bytes = moe_out_bytes.next_multiple_of(256);
         let workspace = workspace
             .max(blk_max_at + blk_max_bytes)
             .next_multiple_of(256);
-        let all = Arc::new(sess.alloc_buffer(workspace + 2 * q_bytes)?);
+        let total =
+            (workspace + 2 * q_bytes).max(moe_ws_need.next_multiple_of(256) + moe_out_bytes);
+        let moe_ws_bytes = total - moe_out_bytes;
+        let all = Arc::new(sess.alloc_buffer(total)?);
         let part = |offset, nbytes| DeviceBuffer::part_of(&all, offset, nbytes);
         Ok(Self {
             workspace: part(0, workspace)?,
             q_full: part(workspace, q_bytes)?,
             attn_out: part(workspace + q_bytes, q_bytes)?,
-            moe_workspace: part(0, all.len())?,
+            moe_workspace: part(0, moe_ws_bytes)?,
+            moe_out_fp32: part(moe_ws_bytes, moe_out_bytes)?,
             idx_scores: part(0, score_bytes)?,
             idx_blk_max: part(blk_max_at, blk_max_bytes)?,
         })
@@ -151,6 +159,11 @@ impl Halves {
             current: None,
             first_row: 0,
         })
+    }
+
+    /// The exchange stream, for work beside a step that does not run in halves.
+    pub(super) fn idle_stream(&self) -> OnecatStream {
+        self.exchange.raw()
     }
 
     /// Runs `sums` on the exchange stream after the work queued on `stream`, without waiting.
@@ -554,6 +567,7 @@ impl DeepseekV41Rank {
                 stream,
             )?;
         } else {
+            self.mix_beside.join(stream)?;
             ops_mhc::hc_expand_fp32(
                 &OnecatHcCollapseExpandDesc {
                     block_out: moe_out_ptr.as_ptr(),

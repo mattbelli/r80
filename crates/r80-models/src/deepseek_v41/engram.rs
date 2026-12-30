@@ -259,16 +259,46 @@ impl DeepseekV41Rank {
                 ops_mhc::ngram_embed_gate_sums_fp32(&desc, stream)?;
                 if self.tp_size > 1 {
                     let tp_comm = require_comm(comm, "DeepSeek-V4.1 Engram gate all_reduce")?;
-                    self.halves.exchange_inside(stream, |stream| {
-                        ops_comm::all_reduce(
-                            tp_comm,
-                            DevicePtr::from_buf(exchange),
-                            DeviceMutPtr::from_buf(exchange),
-                            rows * row_bytes / 4,
-                            OnecatDtype::ONECAT_DTYPE_FP32,
-                            stream,
-                        )
-                    })?;
+                    let val_start = 4 * (self.hidden_size as usize);
+                    let val_end = 5 * (self.hidden_size as usize);
+                    let val_owner = val_start / local_cols;
+                    let single_val_owner =
+                        val_owner < self.tp_size && (val_owner + 1) * local_cols >= val_end;
+                    if rows > 64 && single_val_owner {
+                        // On prefill, the 4 key sums are only 64 B/row while one rank owns all
+                        // 5,120 value columns (10,240 B/row): broadcast the value bit-exactly
+                        // instead of running a full 3-rank Ring AllReduce over zeros.
+                        let sum_bytes = rows * ops_mhc::NGRAM_GATE_SUM_BYTES;
+                        let val_bytes = rows * (self.hidden_size as usize) * 2;
+                        self.halves.exchange_inside(stream, |stream| {
+                            ops_comm::all_reduce(
+                                tp_comm,
+                                DevicePtr::from_buf(exchange),
+                                DeviceMutPtr::from_buf(exchange),
+                                sum_bytes / 4,
+                                OnecatDtype::ONECAT_DTYPE_FP32,
+                                stream,
+                            )?;
+                            ops_comm::broadcast(
+                                tp_comm,
+                                DeviceMutPtr::from_buf_offset(exchange, sum_bytes),
+                                val_bytes,
+                                val_owner as i32,
+                                stream,
+                            )
+                        })?;
+                    } else {
+                        self.halves.exchange_inside(stream, |stream| {
+                            ops_comm::all_reduce(
+                                tp_comm,
+                                DevicePtr::from_buf(exchange),
+                                DeviceMutPtr::from_buf(exchange),
+                                rows * row_bytes / 4,
+                                OnecatDtype::ONECAT_DTYPE_FP32,
+                                stream,
+                            )
+                        })?;
+                    }
                 }
                 desc.key = exchange.as_ptr();
                 ops_mhc::ngram_embed_gate_fp32(&desc, stream)?;

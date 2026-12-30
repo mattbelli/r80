@@ -29,6 +29,7 @@ mod head;
 mod hicache;
 mod init;
 mod layers;
+mod mix_beside;
 mod mla;
 mod mla_dcp;
 mod mla_proj;
@@ -61,6 +62,7 @@ pub use types::{
 
 use engram_host::{EngramDmaRing, EngramTicket, SharedEngramHost};
 use layers::Halves;
+use mix_beside::MixBeside;
 use profile::LayerProfiler;
 use types::{
     DSPARK_RING_LEN, DSV41_SLIDING_WINDOW, DeepseekV41Layer, DsparkDrafter, dsv41_is_kv_source,
@@ -238,6 +240,7 @@ pub struct DeepseekV41Rank {
     ev_shared_done: Event,
     _owned_bias_vl: Vec<DeviceBuffer>,
     halves: Halves,
+    mix_beside: MixBeside,
     sum8: bool, // 8-bit numbers between the cards, see `sums`
     step_image_runs: Vec<(i32, i32, bool)>,
     dsv41_vision: Option<Box<r80_vision::deepseek_vit::DeepseekV41VisionTower>>,

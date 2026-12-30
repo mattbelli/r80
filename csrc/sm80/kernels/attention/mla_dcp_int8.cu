@@ -5,6 +5,7 @@
 // STRICT HYGIENE: Zero Torch / Python / getenv, lmem == 0 on SM70.
 
 #include "mla_dcp_int8_common.cuh"
+#include "mla_dcp1_h24_sm80.cuh"
 
 namespace {
 
@@ -1332,6 +1333,11 @@ OnecatStatus onecat_attn_mla_dcp_int8_fused(
   }
   if (desc->num_tokens <= 0) return ONECAT_OK;
   const int32_t dcp_size = (desc->dcp_size > 0) ? desc->dcp_size : 1;
+  // Single-CTA SM80 24-head fused path (TP=3, dcp=1): 1x KV load & INT8 dequant
+  // across all 24 heads + fused attn_sink, tail-64 invRoPE, and group2_layout.
+  if (dcp_size == 1 && dcp1_h24_takes(desc, cdesc)) {
+    return launch_dcp1_h24(desc, cdesc, sess, stream);
+  }
   if (dcp_size == 1 && desc->ratio > 0 && desc->workspace != nullptr &&
       desc->local_q_heads > 0 && (desc->local_q_heads & 7) == 0 &&
       desc->local_q_heads <= 64 && desc->head_dim == 512 &&

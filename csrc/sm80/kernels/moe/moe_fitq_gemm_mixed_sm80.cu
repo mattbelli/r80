@@ -43,8 +43,11 @@ OnecatStatus launch_flow(int64_t tokens, int hidden, int intermediate, const Flo
   };
   return with_hidden(hidden, [&](auto h) {
     return with_intermediate(intermediate, [&](auto n) {
-      return tokens <= kFewTokens ? launch(h, n, std::integral_constant<int, flow_parts(kFewTokens)>{})
-                                  : launch(h, n, std::integral_constant<int, flow_parts(kFewTokens + 1)>{});
+      return tokens <= kFewTokens
+                 ? launch(h, n, std::integral_constant<int, flow_parts(kFewTokens)>{})
+             : tokens <= kMidTokens
+                 ? launch(h, n, std::integral_constant<int, flow_parts(kMidTokens)>{})
+                 : launch(h, n, std::integral_constant<int, flow_parts(kMidTokens + 1)>{});
     });
   });
 }

@@ -18,6 +18,7 @@ use crate::blocks::{StepDeviceStaging, StepStagingConfig, WordTable, resolve_max
 use super::engram_host::{EngramDmaRing, load_shared_engram_host};
 use super::head::{HeadShape, build_head};
 use super::layers::{Halves, SharedBuffers};
+use super::mix_beside::MixBeside;
 use super::profile::LayerProfiler;
 use super::types::{
     DSPARK_BLOCK_SIZE, DSPARK_MAX_DRAFT_BATCH, DSPARK_VERIFY_K, DSV41_CAND_TOPK_BLOCKS,
@@ -163,7 +164,7 @@ impl DeepseekV41Rank {
             .max((DSV41_CAND_TOPK_BLOCKS as usize) * 8)
             .next_multiple_of(64);
         let idx_score_chunk_rows = DSV41_DCP_CHUNK_ROWS.min(max_step_tokens.max(16));
-        let idx_score_rows = (max_batch * 6).clamp(16, 96);
+        let idx_score_rows = (max_batch * DSPARK_VERIFY_K).clamp(16, 96);
         let idx_score_buf_elems = (32 * 1024 * 1024usize).max(idx_score_stride * idx_score_rows);
         let engram_exchange_rows = max_batch.max(256).min(max_step_tokens);
         let idx_topk = DSV41_INDEX_TOPK;
@@ -274,14 +275,14 @@ impl DeepseekV41Rank {
         let has_stage_engram = layers.iter().any(|l| l.engram.is_some());
         let engram_local_cols = (5 * (hidden_size as usize)).div_ceil(32).div_ceil(tp_size) * 32;
         let has_any_indexer = layers.iter().any(|l| l.indexer.is_some());
-        let moe_ws_need = part_rows
+        let moe_ws_need = (part_rows
             * (top_k as usize)
             * ((moe_inter_local as usize)
                 + (hidden_size as usize).max(2 * moe_inter_local as usize))
             * 2
-            + 8 * 1024 * 1024;
-        let ws_min_bytes = if part_rows <= 1024 { 96 } else { 160 } * 1024 * 1024;
-        let ws_alloc_bytes = ws_min_bytes.max(moe_ws_need.min(320 * 1024 * 1024));
+            + 8 * 1024 * 1024)
+            .min(320 * 1024 * 1024);
+        let ws_min_bytes = 96 * 1024 * 1024;
         // The Engram gate borrows the attention's two largest buffers for its [rows, 6144]
         // embeddings and [rows, engram_local_cols] projection.
         let q_cols = if has_stage_engram {
@@ -301,7 +302,9 @@ impl DeepseekV41Rank {
         };
         let shared = SharedBuffers::alloc(
             sess,
-            ws_alloc_bytes,
+            ws_min_bytes,
+            moe_ws_need,
+            part_rows * (hidden_size as usize) * 4,
             part_rows * q_cols * 2,
             score_elems * 2,
             blk_max_elems * 2,
@@ -404,7 +407,7 @@ impl DeepseekV41Rank {
             sess.alloc_buffer((part_rows * 4).max(64 * 8) * (num_experts as usize))?;
         let d_expert_ids = sess.alloc_buffer(part_rows * (top_k as usize) * 4)?;
         let d_expert_weights = sess.alloc_buffer(part_rows * (top_k as usize) * 4)?;
-        let d_moe_out_fp32 = sess.alloc_buffer(part_rows * (hidden_size as usize) * 4)?;
+        let d_moe_out_fp32 = shared.moe_out_fp32;
         let d_shared_gate_up =
             sess.alloc_buffer(part_rows * 2 * (shared_inter_local as usize) * 2)?;
         let d_shared_mid = sess.alloc_buffer(part_rows * (shared_inter_local as usize) * 2)?;
@@ -748,6 +751,7 @@ impl DeepseekV41Rank {
             ev_shared_done,
             _owned_bias_vl: owned_bias_vl,
             halves,
+            mix_beside: MixBeside::new(sess, stream)?,
             sum8: super::sums::wanted_in_8_bits(),
             step_image_runs: Vec::new(),
             dsv41_vision,

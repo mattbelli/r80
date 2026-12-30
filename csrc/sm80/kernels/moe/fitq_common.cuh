@@ -221,10 +221,14 @@ inline bool plan_step(int64_t tokens, int64_t top_k, int64_t hidden, int64_t int
 
 namespace detail {
 
-// The inputs of gate and up are cut into so many parts with blocks of their own. The work of a small step
-// does not fill the card for long, so there shorter blocks end sooner.
+// The inputs of gate and up are cut into so many parts with blocks of their own. Small steps
+// need more blocks to fill the SMs; larger decode steps already saturate all SMs with fewer
+// splits, cutting split-K partial-sum traffic and atomic contention.
 constexpr int64_t kFewTokens = 8;
-constexpr int flow_parts(int64_t tokens) { return tokens <= kFewTokens ? 4 : 2; }
+constexpr int64_t kMidTokens = 16;
+constexpr int flow_parts(int64_t tokens) {
+  return tokens <= kFewTokens ? 4 : tokens <= kMidTokens ? 2 : 1;
+}
 
 // Where the one launch keeps an input among the 64 of a stage: by its place within the four of a
 // trellis state, then by tile. Byte 16 t + 4 s + i lies at 16 s + 4 t + i.

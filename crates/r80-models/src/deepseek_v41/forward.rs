@@ -368,6 +368,7 @@ impl DeepseekV41Rank {
                         let _ = guard.take();
                     }
                 }
+                self.mix_beside.join(stream)?;
                 return Ok(ForwardOutcome::Aborted);
             }
             self.run_attention_part(li, &step, li > slice_start, &mut blocks_listed)?;
@@ -385,6 +386,7 @@ impl DeepseekV41Rank {
             self.close_layer(li, &step, out_fp32, !close_sums)?;
             pacer.after_layer(li, stream)?;
         }
+        self.mix_beside.join(stream)?;
         if !run_egress {
             if stops_early && let Some(p) = &self.layer_profiler {
                 p.end_step(num_tokens);

@@ -31,6 +31,7 @@ impl DeepseekV41Rank {
         num_tokens: i32,
         stream: OnecatStream,
     ) -> Result<()> {
+        self.mix_beside.join(stream)?;
         ops_mhc::hc_mixes_split80_fp32(
             &OnecatHcMixesDesc {
                 hidden_fp32: self.hidden_rows(),
@@ -108,6 +109,12 @@ impl DeepseekV41Rank {
             hc_eps: DSV41_HC_EPS,
             sinkhorn_iters: DSV41_HC_SINKHORN_ITERS,
         };
+        if fuse_ar_comm.is_none() && self.mix_beside.takes(&desc) {
+            return self
+                .mix_beside
+                .run(&desc, self.halves.idle_stream(), stream);
+        }
+        self.mix_beside.join(stream)?;
         if let Some(c) = fuse_ar_comm {
             ops_mhc::comm_ll_ar_mhc_transition_fp32(c, &desc, stream)
         } else {

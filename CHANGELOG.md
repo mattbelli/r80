@@ -14,6 +14,11 @@ All notable changes to **r80** (Pure-Rust 2024 + AOT Ampere `sm_80` & Volta `sm_
 - **Draft certainty for DeepSeek-V4.1**: `r80 pack` keeps the drafter's `confidence_head`, and each round checks only as many drafted tokens as are likely to hold (new kernel `onecat_spec_draft_certainty`, `sm_80` and `sm_70`). +2.2 / +4.4 / +1.1 % writing speed for 1 / 2 / 4 users. Drafters packed without the head work as before.
 - **Late-layer drop for DeepSeek-V4.1**: chunks of a long prompt stop before layers 21–39, which remember only the last 128 tokens. The result is exact. Reading is 1.35x as fast at 5.7K tokens, 1.62x at 16K and 1.81x at 64K (8,678 tok/s on 3x A100). `ONECAT_DSV41_LATE_DROP=0` switches it off.
 - **Output head of DeepSeek-V4.1 in 8 bits only**: once the 8-bit head is built, the memory of its FP16 rows goes to the RoPE caches and window rings. On 3x A100 80GB that makes room for 938K tokens of context with 8 users, instead of 671K with 4.
+- **Longer drafts for DeepSeek-V4.1**: the drafter writes up to 7 tokens instead of 5 (`DSPARK_BLOCK_SIZE`). The first 5 positions see the same keys as before, and rounds of 5 or fewer run on 5 rows.
+- **8-bit Markov head for the drafter (`sm_80`)**: `onecat_spec_markov_multi_step_i8` goes over the whole vocabulary with `m16n8k32`, and skips noise draws that cannot win. `ONECAT_DSV41_MARKOV_I8=0` keeps the BF16 head.
+- **Faster DeepSeek-V4.1 kernels (`sm_80`)**: prompt attention for 24 heads in one block (`mla_dcp1_h24_sm80.cuh`), one pass over the experts' shared output signs, Engram values sent by the one card that owns them, and mHC mixes computed beside the next sublayer (`ONECAT_DSV41_MIX_BESIDE=0` switches that off; same numbers, bit for bit).
+
+  Together on 3x A100 PCIe, chunks of 2,048: reading 64K tokens 8,811 → 10,280 tok/s, one user 221 → 231 tok/s with mixed text and about 20 % more with JSON, 4 and 8 users within a few percent, 946K tokens of context. `sm_70` compiles and keeps the BF16 head and the transition in one go; the longer drafts have not run on a V100 yet.
 - **Time limit for waits between cards**: a card that is gone ends in an error after a minute instead of a hang.
 
 ### Fixed

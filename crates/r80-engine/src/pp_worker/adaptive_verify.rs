@@ -98,8 +98,8 @@ pub(super) fn verify_capture_shapes(
         let ranges = if rows > 6 {
             [
                 (1, 2..rows),
-                (2, 4..rows),
-                (4, 4..rows),
+                (2, 3..rows),
+                (4, 3..rows),
                 (8, 3..6),
                 (16, 2..5),
             ]

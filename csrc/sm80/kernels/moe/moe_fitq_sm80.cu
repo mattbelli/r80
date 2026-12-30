@@ -628,6 +628,101 @@ __global__ void __launch_bounds__(32 * served_top_k(kHidden))
   }
 }
 
+// Decode combine when all experts share the same down svh output signs:
+// sum weighted down outputs first, then run a single H128 and apply the shared sign once.
+// 1 warp per 128-col block (32 threads/CTA, 0B SMEM, 0 __syncthreads).
+template <int kHidden, int OutMode>
+__global__ void __launch_bounds__(32)
+    fitq_combine_shared_signs_kernel(const float* down, const float* weights,
+                                     Routing routing, const int* table,
+                                     int64_t assignments, int64_t rows,
+                                     const float* addend, void* out) {
+  constexpr int kTopK = served_top_k(kHidden);
+  constexpr int kBlocks = kHidden / 128;
+  const int64_t task = blockIdx.x;
+  if (task >= rows * kBlocks) return;
+
+  const int lane = static_cast<int>(threadIdx.x);
+  const int64_t row = task / kBlocks;
+  const int col = static_cast<int>(task % kBlocks) * 128 + 4 * lane;
+  const int* const position = table + RouteLayout::position_offset(assignments);
+
+  float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  bool any = false;
+#pragma unroll
+  for (int r = 0; r < kTopK; ++r) {
+    const int64_t assignment = row * kTopK + r;
+    const int pos = __ldg(position + assignment);
+    if (pos < 0) continue;
+    any = true;
+    const float w = __ldg(weights + assignment);
+    const float4 d = *reinterpret_cast<const float4*>(down + int64_t(pos) * kHidden + col);
+    sum[0] = __fmaf_rn(d.x, w, sum[0]);
+    sum[1] = __fmaf_rn(d.y, w, sum[1]);
+    sum[2] = __fmaf_rn(d.z, w, sum[2]);
+    sum[3] = __fmaf_rn(d.w, w, sum[3]);
+  }
+
+  if (any) {
+    hadamard128_warp(sum, lane);
+    const half* const svh = expert_part(routing, 0, 2, 2) + col;
+    half svh4[4];
+    load4(svh, svh4);
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+      sum[i] = __fmul_rn(sum[i], svh_out_sign(svh4[i]));
+  }
+
+  const int64_t dst_off = row * kHidden + col;
+  if (addend != nullptr) {
+    float add4[4];
+    if (aligned16(addend)) {
+      load4(addend + dst_off, add4);
+    } else {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) add4[i] = addend[dst_off + i];
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+      sum[i] = as_stored<OutMode>(sum[i]) + add4[i];
+  }
+
+  if constexpr (OutMode == 2) {
+    if (aligned16(out)) {
+      *reinterpret_cast<float4*>(static_cast<float*>(out) + dst_off) =
+          make_float4(sum[0], sum[1], sum[2], sum[3]);
+    } else {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) store1_out<OutMode>(out, dst_off + i, sum[i]);
+    }
+  } else if constexpr (OutMode == 1) {
+    if ((reinterpret_cast<uintptr_t>(out) & 7u) == 0u) {
+      const half2 p0 = __floats2half2_rn(sum[0], sum[1]);
+      const half2 p1 = __floats2half2_rn(sum[2], sum[3]);
+      *reinterpret_cast<uint2*>(static_cast<half*>(out) + dst_off) =
+          make_uint2(*reinterpret_cast<const uint32_t*>(&p0),
+                     *reinterpret_cast<const uint32_t*>(&p1));
+    } else {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) store1_out<OutMode>(out, dst_off + i, sum[i]);
+    }
+  } else {
+    if ((reinterpret_cast<uintptr_t>(out) & 7u) == 0u) {
+      const uint32_t w0 =
+          uint32_t(__bfloat16_as_ushort(__float2bfloat16_rn(sum[0]))) |
+          (uint32_t(__bfloat16_as_ushort(__float2bfloat16_rn(sum[1]))) << 16);
+      const uint32_t w1 =
+          uint32_t(__bfloat16_as_ushort(__float2bfloat16_rn(sum[2]))) |
+          (uint32_t(__bfloat16_as_ushort(__float2bfloat16_rn(sum[3]))) << 16);
+      *reinterpret_cast<uint2*>(static_cast<__nv_bfloat16*>(out) + dst_off) =
+          make_uint2(w0, w1);
+    } else {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) store1_out<OutMode>(out, dst_off + i, sum[i]);
+    }
+  }
+}
+
 template <int kHidden, int OutMode>
 __global__ void __launch_bounds__(32 * kCombineWarps)
     fitq_combine_fp64_kernel(const float* down, const float* weights,
@@ -892,7 +987,8 @@ OnecatStatus launch_gemm_by_code(Code code, int hidden, int intermediate, int pr
 }
 
 template <int kHidden, int OutMode>
-OnecatStatus launch_combine_typed(bool is_decode, const float* down_result,
+OnecatStatus launch_combine_typed(bool is_decode, bool shared_down_signs,
+                                  const float* down_result,
                                   const float* w_ptr, const Routing& routing,
                                   const int* table, int64_t assignments,
                                   int64_t rows, const float* addend, void* out_ptr,
@@ -903,9 +999,15 @@ OnecatStatus launch_combine_typed(bool is_decode, const float* down_result,
       onecat::detail::set_last_error("onecat_moe_fitq_forward: combine grid overflow");
       return ONECAT_ERR_INVALID_ARG;
     }
-    fitq_combine_route_kernel<kHidden, OutMode>
-        <<<static_cast<unsigned int>(tasks), 32 * served_top_k(kHidden), 0, stream>>>(
-            down_result, w_ptr, routing, table, assignments, rows, addend, out_ptr);
+    if (shared_down_signs) {
+      fitq_combine_shared_signs_kernel<kHidden, OutMode>
+          <<<static_cast<unsigned int>(tasks), 32, 0, stream>>>(
+              down_result, w_ptr, routing, table, assignments, rows, addend, out_ptr);
+    } else {
+      fitq_combine_route_kernel<kHidden, OutMode>
+          <<<static_cast<unsigned int>(tasks), 32 * served_top_k(kHidden), 0, stream>>>(
+              down_result, w_ptr, routing, table, assignments, rows, addend, out_ptr);
+    }
   } else {
     const int64_t blocks =
         (rows * (kHidden / 512) + kCombineWarps - 1) / kCombineWarps;
@@ -1003,7 +1105,7 @@ OnecatStatus launch_combine(const OnecatMoeFitqDesc* desc, const float* down,
                       : desc->output_dtype == ONECAT_DTYPE_FP16
                           ? launch_combine_typed<kHidden, 1>
                           : launch_combine_typed<kHidden, 0>;
-  return launch(desc->is_decode, down, desc->topk_weights, routing, table,
+  return launch(desc->is_decode, desc->shared_down_signs, down, desc->topk_weights, routing, table,
                 assignments, desc->num_tokens, static_cast<const float*>(desc->addend), desc->output,
                 onecat::detail::unwrap_stream(stream));
 }
@@ -1096,7 +1198,7 @@ OnecatStatus onecat_moe_fitq_workspace_bytes(int32_t max_tokens,
   // A small step in one launch needs more than its share, so the largest one counts as well.
   const auto small = std::min<int64_t>(max_tokens, kSmallStepTokens);
   if (in_one_launch(small, hidden_size, true, down_code)) {
-    for (const int64_t tokens : {small, std::min(small, detail::kFewTokens)})
+    for (const int64_t tokens : {small, std::min(small, detail::kMidTokens), std::min(small, detail::kFewTokens)})
       bytes = std::max(bytes, detail::FlowPlan::make(tokens, top_k, hidden_size, intermediate_size).total_bytes);
   }
   *out_bytes = static_cast<size_t>(bytes);
